@@ -996,10 +996,10 @@ private fun launchOptionalGoogleSignIn(
         return
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (resId != 0) context.getString(resId) else "1008623511177-d9ccgafh924n79a0gthnjma0b06se3jk.apps.googleusercontent.com"
     } catch (_: Exception) {
-        onComplete(null, "Google Sign-In client ID not configured in this build")
-        return
+        "1008623511177-d9ccgafh924n79a0gthnjma0b06se3jk.apps.googleusercontent.com"
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
     val request = GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
