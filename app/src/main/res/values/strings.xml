@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">RubiVault</string>
+    <string name="alias_calculator">Calculator</string>
+    <string name="alias_weather">Weather</string>
+    <string name="alias_notes">Notes</string>
+    <string name="alias_compass">Compass</string>
+    <string name="calculator_title">Calculator</string>
+    <string name="converter_title">Converter</string>
+    <string name="history_title">History</string>
+    <string name="set_pin_cta">Set PIN</string>
+    <string name="clear_all">AC</string>
+    <string name="delete_char">DEL</string>
+    <string name="vault_title">Private Vault</string>
+    <string name="decoy_vault_title">Saved Photos</string>
+    <string name="master_console_title">Master Device Console</string>
+    <string name="settings_title">Vault Settings</string>
+    <string name="settings_gate_title">Verify Access PIN</string>
+    <string name="first_pin_title">Create Primary PIN</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="lock_media">Lock Media</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_history">Calculation history</string>
+    <string name="cd_lock_vault">Lock and return to calculator</string>
+    <string name="cd_settings">Open settings</string>
+    <string name="cd_search">Search media</string>
+    <string name="cd_toggle_view">Toggle grid or list view</string>
+    <string name="cd_add_media">Add and encrypt photos or videos</string>
+    <string name="cd_delete">Delete item</string>
+    <string name="cd_restore">Restore item</string>
+    <string name="cd_backspace">Backspace</string>
+    <string name="cd_encrypted_media">Encrypted media</string>
+</resources>

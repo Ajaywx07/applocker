@@ -1,0 +1,268 @@
+package com.example.core.security
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import com.example.core.calculator.PinRouter
+import com.example.ui.theme.AccentPreset
+import com.example.ui.theme.ThemeMode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
+
+enum class VaultMode(val namespace: String) {
+    PRIMARY("vault_primary"),
+    DECOY("vault_decoy")
+}
+
+enum class BiometricTargetMode(val label: String) {
+    PRIMARY("Real Vault"),
+    DECOY("Fake Vault")
+}
+
+enum class LauncherAliasOption(
+    val label: String,
+    val subtitle: String,
+    val classNameSuffix: String
+) {
+    CALCULATOR("Calculator", "Standard scientific calculator disguise", ".CalculatorAlias"),
+    WEATHER("Weather", "Disguised label as a local weather utility", ".WeatherAlias"),
+    NOTES("Notes", "Disguised label as a minimalist notepad", ".NotesAlias"),
+    COMPASS("Compass", "Disguised label as a navigation compass", ".CompassAlias")
+}
+
+data class SecuritySettingsState(
+    val hasPrimaryPin: Boolean = false,
+    val hasDecoyPin: Boolean = false,
+    val requireCurrentPinToChange: Boolean = true,
+    val biometricEnabled: Boolean = false,
+    val biometricTarget: BiometricTargetMode = BiometricTargetMode.PRIMARY,
+    val autoLockSeconds: Int = 0, // 0 = Instant on background, 30, 60, 300
+    val trashRetentionDays: Int = 30, // 7, 14, 30, 0 = Never
+    val thumbnailQualityPx: Int = 720, // 400, 720, 1080
+    val gridColumns: Int = 3, // 2, 3, 4
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val accentPreset: AccentPreset = AccentPreset.RUBY,
+    val activeAlias: LauncherAliasOption = LauncherAliasOption.CALCULATOR,
+    val fakeCrashEnabled: Boolean = false,
+    val shakeToCloseEnabled: Boolean = false,
+    val faceDownAutoLockEnabled: Boolean = false,
+    val intruderAlertEnabled: Boolean = true,
+    val duressWipeEnabled: Boolean = false,
+    val requirePinForSettings: Boolean = false,
+    val flagSecureEnabled: Boolean = true,
+    val deviceId: String = "",
+    val deviceDisplayName: String = "",
+    val keyVersion: Int = 1,
+    val lastKeyRotationMs: Long = 0L
+)
+
+/**
+ * Manages hashed credentials and modular stealth/vault preferences.
+ * Master PIN is fixed in PinRouter and never stored or exposed in preferences.
+ */
+class SecurityPreferences(context: Context) {
+
+    private val prefs: SharedPreferences = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _state = MutableStateFlow(loadState())
+    val state: StateFlow<SecuritySettingsState> = _state.asStateFlow()
+
+    init {
+        if (prefs.getString(KEY_DEVICE_ID, null).isNullOrBlank()) {
+            val id = "dev_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            prefs.edit().putString(KEY_DEVICE_ID, id).apply()
+            refresh()
+        }
+    }
+
+    private fun loadState(): SecuritySettingsState {
+        val themeName = prefs.getString(KEY_THEME_MODE, ThemeMode.DARK.name)
+        val accentName = prefs.getString(KEY_ACCENT_PRESET, AccentPreset.RUBY.name)
+        val aliasName = prefs.getString(KEY_ALIAS, LauncherAliasOption.CALCULATOR.name)
+        val bioTargetName = prefs.getString(KEY_BIOMETRIC_TARGET, BiometricTargetMode.PRIMARY.name)
+        val defaultModel = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+            .trim()
+            .ifBlank { "Android Device" }
+            .take(60)
+        return SecuritySettingsState(
+            hasPrimaryPin = !prefs.getString(KEY_PRIMARY_PIN_HASH, null).isNullOrBlank(),
+            hasDecoyPin = !prefs.getString(KEY_DECOY_PIN_HASH, null).isNullOrBlank(),
+            requireCurrentPinToChange = prefs.getBoolean(KEY_REQUIRE_CURRENT_PIN, true),
+            biometricEnabled = prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false),
+            biometricTarget = BiometricTargetMode.entries.firstOrNull { it.name == bioTargetName }
+                ?: BiometricTargetMode.PRIMARY,
+            autoLockSeconds = prefs.getInt(KEY_AUTO_LOCK_SECONDS, 0),
+            trashRetentionDays = prefs.getInt(KEY_TRASH_RETENTION_DAYS, 30),
+            thumbnailQualityPx = prefs.getInt(KEY_THUMBNAIL_QUALITY_PX, 720),
+            gridColumns = prefs.getInt(KEY_GRID_COLUMNS, 3).coerceIn(2, 4),
+            themeMode = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.DARK,
+            accentPreset = AccentPreset.entries.firstOrNull { it.name == accentName } ?: AccentPreset.RUBY,
+            activeAlias = LauncherAliasOption.entries.firstOrNull { it.name == aliasName }
+                ?: LauncherAliasOption.CALCULATOR,
+            fakeCrashEnabled = prefs.getBoolean(KEY_FAKE_CRASH, false),
+            shakeToCloseEnabled = prefs.getBoolean(KEY_SHAKE_TO_CLOSE, false),
+            faceDownAutoLockEnabled = prefs.getBoolean(KEY_FACE_DOWN_LOCK, false),
+            intruderAlertEnabled = prefs.getBoolean(KEY_INTRUDER_ALERT, true),
+            duressWipeEnabled = prefs.getBoolean(KEY_DURESS_WIPE, false),
+            requirePinForSettings = prefs.getBoolean(KEY_REQUIRE_PIN_FOR_SETTINGS, false),
+            flagSecureEnabled = prefs.getBoolean(KEY_FLAG_SECURE, true),
+            deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: "",
+            deviceDisplayName = prefs.getString(KEY_DEVICE_DISPLAY_NAME, defaultModel) ?: defaultModel,
+            keyVersion = prefs.getInt(KEY_KEY_VERSION, 1),
+            lastKeyRotationMs = prefs.getLong(KEY_LAST_KEY_ROTATION_MS, 0L)
+        )
+    }
+
+    private fun refresh() {
+        _state.value = loadState()
+    }
+
+    fun verifyPrimaryPin(pin: String): Boolean =
+        PinHasher.verifyPin(pin, prefs.getString(KEY_PRIMARY_PIN_HASH, null))
+
+    fun verifyDecoyPin(pin: String): Boolean =
+        PinHasher.verifyPin(pin, prefs.getString(KEY_DECOY_PIN_HASH, null))
+
+    fun setPrimaryPin(newPin: String) {
+        prefs.edit().putString(KEY_PRIMARY_PIN_HASH, PinHasher.hashPin(newPin)).apply()
+        refresh()
+    }
+
+    fun setDecoyPin(newPin: String) {
+        prefs.edit().putString(KEY_DECOY_PIN_HASH, PinHasher.hashPin(newPin)).apply()
+        refresh()
+    }
+
+    fun clearDecoyPin() {
+        prefs.edit().remove(KEY_DECOY_PIN_HASH).apply()
+        refresh()
+    }
+
+    fun setRequireCurrentPinToChange(required: Boolean) {
+        prefs.edit().putBoolean(KEY_REQUIRE_CURRENT_PIN, required).apply()
+        refresh()
+    }
+
+    fun setBiometricConfig(enabled: Boolean, target: BiometricTargetMode) {
+        prefs.edit()
+            .putBoolean(KEY_BIOMETRIC_ENABLED, enabled)
+            .putString(KEY_BIOMETRIC_TARGET, target.name)
+            .apply()
+        refresh()
+    }
+
+    fun setAutoLockSeconds(seconds: Int) {
+        prefs.edit().putInt(KEY_AUTO_LOCK_SECONDS, seconds).apply()
+        refresh()
+    }
+
+    fun setTrashRetentionDays(days: Int) {
+        prefs.edit().putInt(KEY_TRASH_RETENTION_DAYS, days).apply()
+        refresh()
+    }
+
+    fun setThumbnailQualityPx(px: Int) {
+        prefs.edit().putInt(KEY_THUMBNAIL_QUALITY_PX, px).apply()
+        refresh()
+    }
+
+    fun setGridColumns(columns: Int) {
+        prefs.edit().putInt(KEY_GRID_COLUMNS, columns.coerceIn(2, 4)).apply()
+        refresh()
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+        refresh()
+    }
+
+    fun setAccentPreset(accent: AccentPreset) {
+        prefs.edit().putString(KEY_ACCENT_PRESET, accent.name).apply()
+        refresh()
+    }
+
+    fun setAlias(alias: LauncherAliasOption) {
+        prefs.edit().putString(KEY_ALIAS, alias.name).apply()
+        refresh()
+    }
+
+    fun setFakeCrashEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FAKE_CRASH, enabled).apply()
+        refresh()
+    }
+
+    fun setShakeToCloseEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHAKE_TO_CLOSE, enabled).apply()
+        refresh()
+    }
+
+    fun setFaceDownAutoLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FACE_DOWN_LOCK, enabled).apply()
+        refresh()
+    }
+
+    fun setIntruderAlertEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_INTRUDER_ALERT, enabled).apply()
+        refresh()
+    }
+
+    fun setDuressWipeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DURESS_WIPE, enabled).apply()
+        refresh()
+    }
+
+    fun setRequirePinForSettings(required: Boolean) {
+        prefs.edit().putBoolean(KEY_REQUIRE_PIN_FOR_SETTINGS, required).apply()
+        refresh()
+    }
+
+    fun setFlagSecureEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FLAG_SECURE, enabled).apply()
+        refresh()
+    }
+
+    fun recordKeyRotation(newVersion: Int) {
+        prefs.edit()
+            .putInt(KEY_KEY_VERSION, newVersion)
+            .putLong(KEY_LAST_KEY_ROTATION_MS, System.currentTimeMillis())
+            .apply()
+        refresh()
+    }
+
+    fun isPinColliding(candidate: String, exclude: String): Boolean {
+        if (PinRouter.isFixedMasterPin(candidate)) return true
+        if (exclude != "PRIMARY" && verifyPrimaryPin(candidate)) return true
+        if (exclude != "DECOY" && verifyDecoyPin(candidate)) return true
+        return false
+    }
+
+    companion object {
+        private const val PREFS_NAME = "rubivault_security_config"
+        private const val KEY_PRIMARY_PIN_HASH = "primary_pin_hash"
+        private const val KEY_DECOY_PIN_HASH = "decoy_pin_hash"
+        private const val KEY_REQUIRE_CURRENT_PIN = "require_current_pin"
+        private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
+        private const val KEY_BIOMETRIC_TARGET = "biometric_target"
+        private const val KEY_AUTO_LOCK_SECONDS = "auto_lock_seconds"
+        private const val KEY_TRASH_RETENTION_DAYS = "trash_retention_days"
+        private const val KEY_THUMBNAIL_QUALITY_PX = "thumbnail_quality_px"
+        private const val KEY_GRID_COLUMNS = "grid_columns"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_ACCENT_PRESET = "accent_preset"
+        private const val KEY_ALIAS = "active_alias"
+        private const val KEY_FAKE_CRASH = "fake_crash_enabled"
+        private const val KEY_SHAKE_TO_CLOSE = "shake_to_close_enabled"
+        private const val KEY_FACE_DOWN_LOCK = "face_down_lock_enabled"
+        private const val KEY_INTRUDER_ALERT = "intruder_alert_enabled"
+        private const val KEY_DURESS_WIPE = "duress_wipe"
+        private const val KEY_REQUIRE_PIN_FOR_SETTINGS = "require_pin_for_settings"
+        private const val KEY_FLAG_SECURE = "flag_secure_enabled"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_DEVICE_DISPLAY_NAME = "device_display_name"
+        private const val KEY_KEY_VERSION = "key_version"
+        private const val KEY_LAST_KEY_ROTATION_MS = "last_key_rotation_ms"
+    }
+}

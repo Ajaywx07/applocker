@@ -1,0 +1,175 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDeviceRecord(data, userId, deviceId) {
+      return data.userId is string && data.userId == userId &&
+        data.deviceId is string && data.deviceId == deviceId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.platformInfo is string && data.platformInfo.size() >= 1 && data.platformInfo.size() <= 60 &&
+        data.consentGranted is bool &&
+        data.removePublicCopyDefault is bool &&
+        data.keyVersion is int && data.keyVersion >= 1 && data.keyVersion <= 10000 &&
+        data.vaultCount is int && data.vaultCount >= 0 && data.vaultCount <= 100000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidRemoteVaultItem(data, userId, deviceId) {
+      return data.userId is string && data.userId == userId &&
+        data.deviceId is string && data.deviceId == deviceId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 64 &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 524288000 &&
+        data.cipherAlgo is string && data.cipherAlgo.size() >= 3 && data.cipherAlgo.size() <= 32 &&
+        data.keyVersion is int && data.keyVersion >= 1 && data.keyVersion <= 10000 &&
+        data.folderNamespace is string && data.folderNamespace == ('vault_remote/' + deviceId) &&
+        data.sourceType in ['LOCAL_LOCK', 'REMOTE_SCOPED_LOCK'] &&
+        data.removedFromPublicGallery is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGalleryRequest(data, userId, deviceId) {
+      return data.userId is string && data.userId == userId &&
+        data.targetDeviceId is string && data.targetDeviceId == deviceId &&
+        data.requestLabel is string && data.requestLabel.size() >= 1 && data.requestLabel.size() <= 120 &&
+        data.status in ['PENDING', 'APPROVED', 'LOCKED', 'DECLINED'] &&
+        data.removePublicCopy is bool &&
+        data.selectedCount is int && data.selectedCount >= 0 && data.selectedCount <= 500 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- Paired Device Registry ---
+    match /users/{userId}/devices/{deviceId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(deviceId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(deviceId) &&
+        incoming().keys().hasAll([
+          'userId', 'deviceId', 'displayName', 'platformInfo',
+          'consentGranted', 'removePublicCopyDefault', 'keyVersion',
+          'vaultCount', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'deviceId', 'displayName', 'platformInfo',
+          'consentGranted', 'removePublicCopyDefault', 'keyVersion',
+          'vaultCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidDeviceRecord(incoming(), userId, deviceId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(deviceId) &&
+        isValidDeviceRecord(incoming(), userId, deviceId) &&
+        incoming().userId == existing().userId &&
+        incoming().deviceId == existing().deviceId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'platformInfo', 'consentGranted',
+          'removePublicCopyDefault', 'keyVersion', 'vaultCount', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(deviceId);
+
+      // --- Device-Isolated Encrypted Vault Items ---
+      match /vault_items/{itemId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(deviceId) && isValidId(itemId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(deviceId) &&
+          isValidId(itemId) &&
+          incoming().keys().hasAll([
+            'userId', 'deviceId', 'title', 'mimeType', 'sizeBytes',
+            'cipherAlgo', 'keyVersion', 'folderNamespace', 'sourceType',
+            'removedFromPublicGallery', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'deviceId', 'title', 'mimeType', 'sizeBytes',
+            'cipherAlgo', 'keyVersion', 'folderNamespace', 'sourceType',
+            'removedFromPublicGallery', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidRemoteVaultItem(incoming(), userId, deviceId) &&
+          exists(/databases/$(database)/documents/users/$(userId)/devices/$(deviceId));
+
+        allow update: if isOwner(userId) &&
+          isValidId(deviceId) &&
+          isValidId(itemId) &&
+          isValidRemoteVaultItem(incoming(), userId, deviceId) &&
+          incoming().userId == existing().userId &&
+          incoming().deviceId == existing().deviceId &&
+          incoming().folderNamespace == existing().folderNamespace &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'keyVersion', 'removedFromPublicGallery', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(deviceId) && isValidId(itemId);
+      }
+
+      // --- Opt-In Remote Gallery Requests ---
+      match /gallery_requests/{requestId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(deviceId) && isValidId(requestId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(deviceId) &&
+          isValidId(requestId) &&
+          incoming().keys().hasAll([
+            'userId', 'targetDeviceId', 'requestLabel', 'status',
+            'removePublicCopy', 'selectedCount', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'targetDeviceId', 'requestLabel', 'status',
+            'removePublicCopy', 'selectedCount', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidGalleryRequest(incoming(), userId, deviceId) &&
+          incoming().status == 'PENDING' &&
+          exists(/databases/$(database)/documents/users/$(userId)/devices/$(deviceId));
+
+        allow update: if isOwner(userId) &&
+          isValidId(deviceId) &&
+          isValidId(requestId) &&
+          isValidGalleryRequest(incoming(), userId, deviceId) &&
+          incoming().userId == existing().userId &&
+          incoming().targetDeviceId == existing().targetDeviceId &&
+          incoming().createdAt == existing().createdAt &&
+          !(existing().status in ['LOCKED', 'DECLINED']) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'selectedCount', 'removePublicCopy', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(deviceId) && isValidId(requestId);
+      }
+    }
+  }
+}

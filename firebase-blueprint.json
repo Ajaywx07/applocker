@@ -1,0 +1,203 @@
+{
+  "entities": {
+    "DeviceRecord": {
+      "title": "DeviceRecord",
+      "description": "A paired device registered under the user's opt-in Master Console workspace with explicit user consent.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Unique stable identifier for this paired device namespace."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Human-readable device label (e.g., Pixel 9 Pro)."
+        },
+        "platformInfo": {
+          "type": "string",
+          "description": "OS version summary (e.g., Android 16 / API 36)."
+        },
+        "consentGranted": {
+          "type": "boolean",
+          "description": "Explicit opt-in consent state on the target device for remote gallery requests."
+        },
+        "removePublicCopyDefault": {
+          "type": "boolean",
+          "description": "Whether remote locks request removing public gallery copies on the target device."
+        },
+        "keyVersion": {
+          "type": "integer",
+          "description": "Active encryption key version rotated on the device."
+        },
+        "vaultCount": {
+          "type": "integer",
+          "description": "Count of encrypted items isolated inside this device namespace."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the device was registered. Clients submit FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update. Clients submit FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "deviceId",
+        "displayName",
+        "platformInfo",
+        "consentGranted",
+        "removePublicCopyDefault",
+        "keyVersion",
+        "vaultCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RemoteVaultItem": {
+      "title": "RemoteVaultItem",
+      "description": "Encrypted metadata entry isolated inside a single paired device's namespace folder.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Target device namespace ID enforcing strict cross-device isolation."
+        },
+        "title": {
+          "type": "string",
+          "description": "Encrypted or sanitized display name of the vaulted item."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type (e.g., image/jpeg)."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "Encrypted payload size in bytes."
+        },
+        "cipherAlgo": {
+          "type": "string",
+          "description": "Authenticated cipher identifier (e.g., AES-256-GCM)."
+        },
+        "keyVersion": {
+          "type": "integer",
+          "description": "Version of the device encryption key."
+        },
+        "folderNamespace": {
+          "type": "string",
+          "description": "Isolated namespace path (vault_remote/<deviceId>)."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["LOCAL_LOCK", "REMOTE_SCOPED_LOCK"],
+          "description": "Origin of the lock action."
+        },
+        "removedFromPublicGallery": {
+          "type": "boolean",
+          "description": "Indicates if removal from public gallery was requested/completed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of lock event. Clients submit FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update. Clients submit FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "deviceId",
+        "title",
+        "mimeType",
+        "sizeBytes",
+        "cipherAlgo",
+        "keyVersion",
+        "folderNamespace",
+        "sourceType",
+        "removedFromPublicGallery",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GalleryRequest": {
+      "title": "GalleryRequest",
+      "description": "Opt-in remote gallery thumbnail request scoped to a single paired device.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "description": "ID of the target paired device."
+        },
+        "requestLabel": {
+          "type": "string",
+          "description": "Short label describing the scoped thumbnail request."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "LOCKED", "DECLINED"],
+          "description": "Workflow state of the scoped remote gallery request."
+        },
+        "removePublicCopy": {
+          "type": "boolean",
+          "description": "Whether selected items should be removed from the target device's public gallery."
+        },
+        "selectedCount": {
+          "type": "integer",
+          "description": "Number of thumbnails selected for scoped lock."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation. Clients submit FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of update. Clients submit FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "targetDeviceId",
+        "requestLabel",
+        "status",
+        "removePublicCopy",
+        "selectedCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceRecord" },
+      "description": "Per-user paired device registry with explicit consent flags and namespace isolation."
+    },
+    "/users/{userId}/devices/{deviceId}/vault_items/{itemId}": {
+      "schema": { "$ref": "#/entities/RemoteVaultItem" },
+      "description": "Strictly isolated encrypted metadata records belonging only to deviceId."
+    },
+    "/users/{userId}/devices/{deviceId}/gallery_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/GalleryRequest" },
+      "description": "Opt-in remote gallery thumbnail and scoped lock requests targeting deviceId."
+    }
+  }
+}
