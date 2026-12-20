@@ -25,5 +25,5 @@ When all three secrets are present, the workflow automatically uploads:
 
 ## Local Build Requirements
 - JDK 17+
-- Android SDK (compileSdk 37, minSdk 24)
+- Android SDK (compileSdk 36, minSdk 24)
 - Run `./gradlew :app:assembleDebug` (after decoding `debug.keystore.base64` to `debug.keystore` if needed)
