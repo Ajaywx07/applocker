@@ -10,7 +10,7 @@ import androidx.room.RoomDatabase
         HiddenNoteEntity::class,
         AuditLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VaultDatabase : RoomDatabase() {
@@ -24,7 +24,7 @@ abstract class VaultDatabase : RoomDatabase() {
         PairedDeviceEntity::class,
         CompanionMediaEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class CalcHistoryDatabase : RoomDatabase() {

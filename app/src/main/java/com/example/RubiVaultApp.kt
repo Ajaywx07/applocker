@@ -4,6 +4,7 @@ import android.app.Application
 import com.example.core.calculator.PinRouter
 import com.example.core.data.local.VaultDatabaseSwitcher
 import com.example.core.data.local.VaultRepository
+import com.example.core.data.remote.VaultRelayClient
 import com.example.core.security.CryptoVaultManager
 import com.example.core.security.SecurityPreferences
 
@@ -16,11 +17,16 @@ class AppContainer(application: Application) {
     val pinRouter = PinRouter(securityPreferences)
     val cryptoVaultManager = CryptoVaultManager(application)
     val databaseSwitcher = VaultDatabaseSwitcher(application)
+    val vaultRelayClient = VaultRelayClient(
+        databaseSwitcher = databaseSwitcher,
+        securityPreferences = securityPreferences
+    )
     val vaultRepository = VaultRepository(
         context = application,
         cryptoVaultManager = cryptoVaultManager,
         databaseSwitcher = databaseSwitcher,
-        securityPreferences = securityPreferences
+        securityPreferences = securityPreferences,
+        vaultRelayClient = vaultRelayClient
     )
 }
 

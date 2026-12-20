@@ -2,6 +2,7 @@ package com.example.core.data.local
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import java.util.UUID
 
 @Entity(tableName = "vault_media")
 data class VaultMediaEntity(
@@ -16,7 +17,10 @@ data class VaultMediaEntity(
     val keyVersion: Int = 1,
     val addedAtMs: Long = System.currentTimeMillis(),
     val trashedAtMs: Long? = null,
-    val isBundledSample: Boolean = false
+    val isBundledSample: Boolean = false,
+    val remoteSyncId: String = UUID.randomUUID().toString(),
+    val syncStatus: String = "PENDING", // PENDING, SYNCING, SYNCED, DELETED_LOCALLY, SKIPPED
+    val lastSyncedAtMs: Long? = null
 ) {
     val isImageFile: Boolean
         get() = !isVideo && mimeType.startsWith("image/", ignoreCase = true)
@@ -93,5 +97,11 @@ data class CompanionMediaEntity(
     val isLockedInVault: Boolean = false,
     val isHiddenFromGallery: Boolean = false,
     val sampleResKey: String = "alpine",
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val remoteSyncId: String = "",
+    val deletedLocally: Boolean = false,
+    val deletedLocallyAtMs: Long? = null,
+    val syncState: String = "SYNCED",
+    val encryptedBackupPath: String = "",
+    val thumbnailPreviewPath: String = ""
 )

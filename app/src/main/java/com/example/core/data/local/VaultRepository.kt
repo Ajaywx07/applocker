@@ -6,15 +6,24 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.util.Base64
 import com.example.R
+import com.example.core.data.remote.FirestoreMasterVaultRepository
+import com.example.core.data.remote.RelayCommandType
+import com.example.core.data.remote.RelayMediaMetadata
+import com.example.core.data.remote.VaultRelayClient
 import com.example.core.security.BackupEntry
 import com.example.core.security.CryptoVaultManager
 import com.example.core.security.SecurityPreferences
 import com.example.core.security.VaultMode
+import com.example.core.sync.VaultSyncScheduler
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.UUID
 
 data class StorageDiagnostics(
     val activeCount: Int,
@@ -35,7 +44,8 @@ class VaultRepository(
     private val context: Context,
     private val cryptoVaultManager: CryptoVaultManager,
     private val databaseSwitcher: VaultDatabaseSwitcher,
-    private val securityPreferences: SecurityPreferences
+    private val securityPreferences: SecurityPreferences,
+    private val vaultRelayClient: VaultRelayClient? = null
 ) {
 
     fun observeCalcHistory(): Flow<List<CalcHistoryEntity>> =
@@ -183,6 +193,8 @@ class VaultRepository(
 
             val dao = databaseSwitcher.getDatabase(mode).vaultDao()
             dao.insertFolder(VaultFolderEntity(name = folderName))
+            val remoteSyncId = UUID.randomUUID().toString()
+            val autoSyncEnabled = mode == VaultMode.PRIMARY && securityPreferences.state.value.autoSyncOnLockEnabled
             val entity = VaultMediaEntity(
                 title = title,
                 album = folderName,
@@ -191,7 +203,9 @@ class VaultRepository(
                 mimeType = mimeType,
                 isVideo = isVideo,
                 sizeBytes = originalSize,
-                keyVersion = keyVersion
+                keyVersion = keyVersion,
+                remoteSyncId = remoteSyncId,
+                syncStatus = if (autoSyncEnabled) "PENDING" else "SKIPPED"
             )
             val id = dao.insertMedia(entity)
             dao.insertAuditLog(
@@ -200,6 +214,9 @@ class VaultRepository(
                     summary = "Encrypted '$title' into '$folderName' (${formatSize(originalSize)})"
                 )
             )
+            if (autoSyncEnabled) {
+                VaultSyncScheduler.enqueueMediaSync(context, id, remoteSyncId)
+            }
             entity.copy(id = id)
         }
     }
@@ -254,6 +271,9 @@ class VaultRepository(
                     )
                     cryptoVaultManager.secureDelete(item.encryptedFilePath)
                     dao.deleteMediaById(item.id)
+                    if (mode == VaultMode.PRIMARY && item.remoteSyncId.isNotBlank()) {
+                        handleLocalDeletionOrRestore(item.remoteSyncId, deleted = true)
+                    }
                     count++
                 }
                 dao.insertAuditLog(
@@ -287,6 +307,9 @@ class VaultRepository(
             cryptoVaultManager.secureDelete(item.encryptedFilePath)
             val dao = databaseSwitcher.getDatabase(mode).vaultDao()
             dao.deleteMediaById(item.id)
+            if (mode == VaultMode.PRIMARY && item.remoteSyncId.isNotBlank()) {
+                handleLocalDeletionOrRestore(item.remoteSyncId, deleted = true)
+            }
             dao.insertAuditLog(
                 AuditLogEntity(
                     eventType = "UNLOCK_FILE",
@@ -314,7 +337,15 @@ class VaultRepository(
         withContext(Dispatchers.IO) {
             if (items.isEmpty()) return@withContext
             val dao = databaseSwitcher.getDatabase(mode).vaultDao()
-            dao.setTrashedBulk(items.map { it.id }, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            dao.setTrashedBulk(items.map { it.id }, now)
+            if (mode == VaultMode.PRIMARY) {
+                items.forEach { item ->
+                    if (item.remoteSyncId.isNotBlank()) {
+                        handleLocalDeletionOrRestore(item.remoteSyncId, deleted = true, eventTimeMs = now)
+                    }
+                }
+            }
             dao.insertAuditLog(
                 AuditLogEntity(
                     eventType = "TRASH",
@@ -327,7 +358,17 @@ class VaultRepository(
         withContext(Dispatchers.IO) {
             if (items.isEmpty()) return@withContext
             val dao = databaseSwitcher.getDatabase(mode).vaultDao()
+            val now = System.currentTimeMillis()
             dao.setTrashedBulk(items.map { it.id }, null)
+            if (mode == VaultMode.PRIMARY) {
+                val deviceId = currentDeviceId()
+                val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+                items.forEach { item ->
+                    if (item.remoteSyncId.isNotBlank()) {
+                        companionDao.restoreCompanionFromDeletedLocally(deviceId, item.remoteSyncId, now)
+                    }
+                }
+            }
             dao.insertAuditLog(
                 AuditLogEntity(
                     eventType = "RESTORE",
@@ -340,9 +381,13 @@ class VaultRepository(
         withContext(Dispatchers.IO) {
             if (items.isEmpty()) return@withContext
             val dao = databaseSwitcher.getDatabase(mode).vaultDao()
+            val now = System.currentTimeMillis()
             items.forEach { item ->
                 cryptoVaultManager.secureDelete(item.encryptedFilePath)
                 dao.deleteMediaById(item.id)
+                if (mode == VaultMode.PRIMARY && item.remoteSyncId.isNotBlank()) {
+                    handleLocalDeletionOrRestore(item.remoteSyncId, deleted = true, eventTimeMs = now)
+                }
             }
             dao.insertAuditLog(
                 AuditLogEntity(
@@ -364,6 +409,9 @@ class VaultRepository(
         expired.forEach { item ->
             cryptoVaultManager.secureDelete(item.encryptedFilePath)
             dao.deleteMediaById(item.id)
+            if (mode == VaultMode.PRIMARY && item.remoteSyncId.isNotBlank()) {
+                handleLocalDeletionOrRestore(item.remoteSyncId, deleted = true)
+            }
         }
         if (expired.isNotEmpty()) {
             dao.insertAuditLog(
@@ -655,9 +703,217 @@ class VaultRepository(
 
     suspend fun remoteDeleteCompanionItem(deviceId: String, itemId: Long) =
         withContext(Dispatchers.IO) {
-            databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
-                .deleteCompanionMedia(itemId, deviceId)
+            val dao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val item = dao.getCompanionMediaById(deviceId, itemId)
+            if (item != null) {
+                if (item.encryptedBackupPath.isNotBlank()) {
+                    cryptoVaultManager.secureDelete(item.encryptedBackupPath)
+                }
+                if (item.thumbnailPreviewPath.isNotBlank()) {
+                    cryptoVaultManager.secureDelete(item.thumbnailPreviewPath)
+                }
+            }
+            dao.deleteCompanionMedia(itemId, deviceId)
         }
+
+    // --- WorkManager Auto-Sync, Persistent Master Backup & Relay Helpers ---
+    private fun currentDeviceId(): String =
+        securityPreferences.state.value.deviceId.ifBlank { "dev_local_primary" }
+
+    private fun masterBackupNamespace(deviceId: String): String = "master_backup/$deviceId"
+    private fun masterThumbNamespace(deviceId: String): String = "master_thumbs/$deviceId"
+
+    suspend fun performAutoSyncForMedia(mediaId: Long): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val primaryDao = databaseSwitcher.getDatabase(VaultMode.PRIMARY).vaultDao()
+            val media = primaryDao.getMediaById(mediaId) ?: return@runCatching
+            primaryDao.updateSyncStatus(media.id, "SYNCING", media.lastSyncedAtMs)
+
+            ensureInitialPairedDevices()
+            val deviceId = currentDeviceId()
+            val keyVersion = securityPreferences.state.value.keyVersion
+            val backupFile = cryptoVaultManager.createEncryptedBackupCopy(
+                sourceFilePath = media.encryptedFilePath,
+                sourceNamespace = media.namespace,
+                backupNamespace = masterBackupNamespace(deviceId),
+                keyVersion = keyVersion
+            )
+            val thumbBytes = cryptoVaultManager.createBoundedThumbnailJpeg(
+                filePath = media.encryptedFilePath,
+                expectedNamespace = media.namespace,
+                isVideo = media.isVideo,
+                maxDimensionPx = 256,
+                maxBytes = 65_536
+            )
+            val thumbFilePath = if (thumbBytes != null) {
+                cryptoVaultManager.encryptAndStore(
+                    namespace = masterThumbNamespace(deviceId),
+                    plainBytes = thumbBytes.copyOf(),
+                    keyVersion = keyVersion
+                ).absolutePath
+            } else {
+                ""
+            }
+
+            val now = System.currentTimeMillis()
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val existing = companionDao.findCompanionBySyncId(deviceId, media.remoteSyncId)
+            if (existing != null) {
+                companionDao.refreshSyncedCompanionMedia(
+                    id = existing.id,
+                    title = media.title,
+                    folderName = media.album,
+                    mimeType = media.mimeType,
+                    isVideo = media.isVideo,
+                    sizeBytes = media.sizeBytes,
+                    encryptedBackupPath = backupFile.absolutePath,
+                    thumbnailPreviewPath = thumbFilePath,
+                    updatedAtMs = now
+                )
+            } else {
+                companionDao.insertCompanionMedia(
+                    CompanionMediaEntity(
+                        deviceId = deviceId,
+                        title = media.title,
+                        folderName = media.album,
+                        mimeType = media.mimeType,
+                        isVideo = media.isVideo,
+                        sizeBytes = media.sizeBytes,
+                        isLockedInVault = true,
+                        isHiddenFromGallery = true,
+                        sampleResKey = if (media.isVideo) "video" else "alpine",
+                        updatedAtMs = now,
+                        remoteSyncId = media.remoteSyncId,
+                        deletedLocally = false,
+                        deletedLocallyAtMs = null,
+                        syncState = "SYNCED",
+                        encryptedBackupPath = backupFile.absolutePath,
+                        thumbnailPreviewPath = thumbFilePath
+                    )
+                )
+            }
+
+            primaryDao.updateSyncStatus(media.id, "SYNCED", now)
+            primaryDao.insertAuditLog(
+                AuditLogEntity(
+                    eventType = "AUTO_SYNC",
+                    summary = "Backed up encrypted '${media.title}' to Master Vault & staged thumbnail"
+                )
+            )
+
+            // Push metadata + bounded thumbnail preview through WebSocket Relay
+            vaultRelayClient?.publishMetadataFrame(
+                commandType = RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA,
+                deviceId = deviceId,
+                remoteSyncId = media.remoteSyncId,
+                title = media.title,
+                isVideo = media.isVideo,
+                thumbnailBytes = thumbBytes,
+                deletedLocally = false
+            )
+
+            // Opportunistic Firestore push when signed in
+            runCatching {
+                if (Firebase.auth.currentUser != null) {
+                    val thumbB64 = thumbBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty()
+                    FirestoreMasterVaultRepository(context).lockRemoteItemIntoDeviceNamespace(
+                        deviceId = deviceId,
+                        title = media.title,
+                        mimeType = media.mimeType,
+                        sizeBytes = media.sizeBytes,
+                        keyVersion = keyVersion.toLong(),
+                        sourceType = "LOCAL_LOCK",
+                        removedFromPublicGallery = true,
+                        remoteSyncId = media.remoteSyncId,
+                        isVideo = media.isVideo,
+                        thumbnailBase64Preview = thumbB64
+                    )
+                }
+            }
+            Unit
+        }
+    }
+
+    private suspend fun handleLocalDeletionOrRestore(
+        remoteSyncId: String,
+        deleted: Boolean,
+        eventTimeMs: Long = System.currentTimeMillis()
+    ) {
+        if (!deleted) return
+        // Apply immediately in local central repository and enqueue WorkManager job for remote/relay sync
+        applyLocalDeletionTracking(remoteSyncId, eventTimeMs)
+        VaultSyncScheduler.enqueueLocalDeletionTracking(context, remoteSyncId, eventTimeMs)
+    }
+
+    suspend fun applyLocalDeletionTracking(
+        remoteSyncId: String,
+        deletedAtMs: Long = System.currentTimeMillis()
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val deviceId = currentDeviceId()
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val existing = companionDao.findCompanionBySyncId(deviceId, remoteSyncId) ?: return@runCatching
+            val retainRemote = securityPreferences.state.value.masterExclusionRetainRemote
+
+            if (retainRemote) {
+                // Persistent Storage (No Cascade Deletion): preserve encrypted backup & mark Deleted Locally
+                companionDao.markCompanionDeletedLocally(deviceId, remoteSyncId, deletedAtMs)
+                vaultRelayClient?.publishMetadataFrame(
+                    commandType = RelayCommandType.MARK_DELETED_LOCALLY,
+                    deviceId = deviceId,
+                    remoteSyncId = remoteSyncId,
+                    title = existing.title,
+                    isVideo = existing.isVideo,
+                    thumbnailBytes = null,
+                    deletedLocally = true
+                )
+                runCatching {
+                    if (Firebase.auth.currentUser != null) {
+                        FirestoreMasterVaultRepository(context).markItemDeletedLocally(
+                            deviceId = deviceId,
+                            remoteSyncId = remoteSyncId,
+                            deletedAtMs = deletedAtMs
+                        )
+                    }
+                }
+            } else {
+                // Cascade delete explicitly opted-in by Master settings
+                if (existing.encryptedBackupPath.isNotBlank()) {
+                    cryptoVaultManager.secureDelete(existing.encryptedBackupPath)
+                }
+                if (existing.thumbnailPreviewPath.isNotBlank()) {
+                    cryptoVaultManager.secureDelete(existing.thumbnailPreviewPath)
+                }
+                companionDao.deleteCompanionMedia(existing.id, deviceId)
+            }
+            Unit
+        }
+    }
+
+    suspend fun decryptCompanionThumbnailBitmap(item: CompanionMediaEntity): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (item.thumbnailPreviewPath.isBlank()) return@withContext null
+            runCatching {
+                val plain = cryptoVaultManager.decryptBytes(
+                    filePath = item.thumbnailPreviewPath,
+                    expectedNamespace = masterThumbNamespace(item.deviceId)
+                )
+                try {
+                    BitmapFactory.decodeByteArray(plain, 0, plain.size)
+                } finally {
+                    plain.fill(0)
+                }
+            }.getOrNull()
+        }
+
+    suspend fun fetchMetadataViaRelay(deviceId: String): Result<List<RelayMediaMetadata>> {
+        val relay = vaultRelayClient ?: return Result.failure(IllegalStateException("Relay client unavailable"))
+        return relay.fetchMetadataAndThumbnailsForDevice(deviceId) { thumbPath ->
+            runCatching {
+                cryptoVaultManager.decryptBytes(thumbPath, masterThumbNamespace(deviceId))
+            }.getOrNull()
+        }
+    }
 
     private fun queryDisplayName(uri: Uri): String? {
         return try {

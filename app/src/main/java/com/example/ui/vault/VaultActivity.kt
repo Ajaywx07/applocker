@@ -242,6 +242,8 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
 
                     VaultDestination.MASTER_CONSOLE -> MasterConsoleRoute(
                         vaultRepository = container.vaultRepository,
+                        securityPreferences = container.securityPreferences,
+                        vaultRelayClient = container.vaultRelayClient,
                         onSuppressAutoFinish = { suppress -> isSuppressingAutoFinish = suppress },
                         onBack = {
                             if (startInMaster) lockAndFinishImmediately()

@@ -165,28 +165,42 @@ class FirestoreMasterVaultRepository(
         sizeBytes: Long,
         keyVersion: Long,
         sourceType: String,
-        removedFromPublicGallery: Boolean
+        removedFromPublicGallery: Boolean,
+        remoteSyncId: String,
+        isVideo: Boolean,
+        thumbnailBase64Preview: String
     ): Result<Unit> {
         var docPath = "users/unauthenticated/devices/$deviceId/vault_items"
         return try {
             val uid = requireUserId()
             val safeDeviceId = sanitizeId(deviceId)
-            val docRef = db.collection("users").document(uid)
+            val collectionRef = db.collection("users").document(uid)
                 .collection("devices").document(safeDeviceId)
-                .collection("vault_items").document()
+                .collection("vault_items")
+            val docRef = if (remoteSyncId.isNotBlank()) {
+                collectionRef.document(sanitizeId(remoteSyncId))
+            } else {
+                collectionRef.document()
+            }
             docPath = docRef.path
             val normalizedSource = if (sourceType == "LOCAL_LOCK") "LOCAL_LOCK" else "REMOTE_SCOPED_LOCK"
             val payload = mapOf(
                 "userId" to uid,
                 "deviceId" to safeDeviceId,
+                "remoteSyncId" to remoteSyncId.ifBlank { docRef.id },
                 "title" to title.trim().take(120).ifBlank { "encrypted_item.jpg" },
                 "mimeType" to mimeType.trim().take(64).ifBlank { "image/jpeg" },
+                "isVideo" to isVideo,
                 "sizeBytes" to sizeBytes.coerceIn(0L, 524288000L),
                 "cipherAlgo" to "AES-256-GCM",
                 "keyVersion" to keyVersion.coerceIn(1L, 10000L),
                 "folderNamespace" to "vault_remote/$safeDeviceId",
                 "sourceType" to normalizedSource,
                 "removedFromPublicGallery" to removedFromPublicGallery,
+                "deletedLocally" to false,
+                "deletedLocallyAtMs" to null,
+                "syncStatus" to "SYNCED",
+                "thumbnailBase64Preview" to thumbnailBase64Preview.take(90_000),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -196,6 +210,38 @@ class FirestoreMasterVaultRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun markItemDeletedLocally(
+        deviceId: String,
+        remoteSyncId: String,
+        deletedAtMs: Long
+    ): Result<Unit> {
+        var docPath = "users/unauthenticated/devices/$deviceId/vault_items/$remoteSyncId"
+        return try {
+            val uid = requireUserId()
+            val safeDeviceId = sanitizeId(deviceId)
+            val safeSyncId = sanitizeId(remoteSyncId)
+            val docRef = db.collection("users").document(uid)
+                .collection("devices").document(safeDeviceId)
+                .collection("vault_items").document(safeSyncId)
+            docPath = docRef.path
+            // Persistent Storage (No Cascade Deletion): update status flag instead of deleting document
+            docRef.update(
+                mapOf(
+                    "deletedLocally" to true,
+                    "deletedLocallyAtMs" to deletedAtMs,
+                    "syncStatus" to "DELETED_LOCALLY",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
     }

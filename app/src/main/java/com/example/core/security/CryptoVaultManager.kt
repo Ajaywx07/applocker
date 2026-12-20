@@ -128,6 +128,39 @@ class CryptoVaultManager(private val context: Context) {
         }
     }
 
+    fun createEncryptedBackupCopy(
+        sourceFilePath: String,
+        sourceNamespace: String,
+        backupNamespace: String,
+        keyVersion: Int
+    ): File {
+        val plain = decryptBytes(sourceFilePath, sourceNamespace)
+        return encryptAndStore(backupNamespace, plain, keyVersion)
+    }
+
+    fun createBoundedThumbnailJpeg(
+        filePath: String,
+        expectedNamespace: String,
+        isVideo: Boolean,
+        maxDimensionPx: Int = 256,
+        maxBytes: Int = 65_536
+    ): ByteArray? {
+        val bmp = decryptMediaThumbnail(filePath, expectedNamespace, isVideo, maxDimensionPx) ?: return null
+        return try {
+            var quality = 78
+            var result: ByteArray
+            do {
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                result = baos.toByteArray()
+                quality -= 12
+            } while (result.size > maxBytes && quality >= 24)
+            if (result.size <= maxBytes) result else result.copyOf(maxBytes)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
     private fun decodeSampledBitmap(plain: ByteArray, maxDimensionPx: Int): Bitmap? {
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(plain, 0, plain.size, boundsOpts)

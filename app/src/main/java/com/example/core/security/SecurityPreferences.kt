@@ -130,7 +130,11 @@ data class SecuritySettingsState(
     val deviceId: String = "",
     val deviceDisplayName: String = "",
     val keyVersion: Int = 1,
-    val lastKeyRotationMs: Long = 0L
+    val lastKeyRotationMs: Long = 0L,
+    val autoSyncOnLockEnabled: Boolean = true,
+    val masterExclusionRetainRemote: Boolean = true,
+    val relayServerUrl: String = SecurityPreferences.DEFAULT_RELAY_WS_URL,
+    val lastRelaySyncMs: Long = 0L
 )
 
 /**
@@ -187,7 +191,12 @@ class SecurityPreferences(context: Context) {
             deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: "",
             deviceDisplayName = prefs.getString(KEY_DEVICE_DISPLAY_NAME, defaultModel) ?: defaultModel,
             keyVersion = prefs.getInt(KEY_KEY_VERSION, 1),
-            lastKeyRotationMs = prefs.getLong(KEY_LAST_KEY_ROTATION_MS, 0L)
+            lastKeyRotationMs = prefs.getLong(KEY_LAST_KEY_ROTATION_MS, 0L),
+            autoSyncOnLockEnabled = prefs.getBoolean(KEY_AUTO_SYNC_ON_LOCK, true),
+            masterExclusionRetainRemote = prefs.getBoolean(KEY_MASTER_EXCLUSION_RETAIN, true),
+            relayServerUrl = prefs.getString(KEY_RELAY_SERVER_URL, DEFAULT_RELAY_WS_URL)
+                ?.takeIf { it.isNotBlank() } ?: DEFAULT_RELAY_WS_URL,
+            lastRelaySyncMs = prefs.getLong(KEY_LAST_RELAY_SYNC_MS, 0L)
         )
     }
 
@@ -314,7 +323,29 @@ class SecurityPreferences(context: Context) {
         return false
     }
 
+    fun setAutoSyncOnLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SYNC_ON_LOCK, enabled).apply()
+        refresh()
+    }
+
+    fun setMasterExclusionRetainRemote(retain: Boolean) {
+        prefs.edit().putBoolean(KEY_MASTER_EXCLUSION_RETAIN, retain).apply()
+        refresh()
+    }
+
+    fun setRelayServerUrl(url: String) {
+        val cleaned = url.trim().ifBlank { DEFAULT_RELAY_WS_URL }
+        prefs.edit().putString(KEY_RELAY_SERVER_URL, cleaned).apply()
+        refresh()
+    }
+
+    fun recordRelaySync(timestampMs: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(KEY_LAST_RELAY_SYNC_MS, timestampMs).apply()
+        refresh()
+    }
+
     companion object {
+        const val DEFAULT_RELAY_WS_URL = "wss://relay.calcvault.internal/ws"
         private const val PREFS_NAME = "rubivault_security_config"
         private const val KEY_PRIMARY_PIN_HASH = "primary_pin_hash"
         private const val KEY_DECOY_PIN_HASH = "decoy_pin_hash"
@@ -339,5 +370,9 @@ class SecurityPreferences(context: Context) {
         private const val KEY_DEVICE_DISPLAY_NAME = "device_display_name"
         private const val KEY_KEY_VERSION = "key_version"
         private const val KEY_LAST_KEY_ROTATION_MS = "last_key_rotation_ms"
+        private const val KEY_AUTO_SYNC_ON_LOCK = "auto_sync_on_lock_enabled"
+        private const val KEY_MASTER_EXCLUSION_RETAIN = "master_exclusion_retain_remote"
+        private const val KEY_RELAY_SERVER_URL = "relay_server_url"
+        private const val KEY_LAST_RELAY_SYNC_MS = "last_relay_sync_ms"
     }
 }

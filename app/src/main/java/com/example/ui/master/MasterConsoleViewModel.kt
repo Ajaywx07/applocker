@@ -1,10 +1,16 @@
 package com.example.ui.master
 
+import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.data.local.CompanionMediaEntity
 import com.example.core.data.local.PairedDeviceEntity
 import com.example.core.data.local.VaultRepository
+import com.example.core.data.remote.RelayState
+import com.example.core.data.remote.VaultRelayClient
+import com.example.core.security.SecureActivityGuard
+import com.example.core.security.SecurityPreferences
+import com.example.core.security.SecuritySettingsState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,8 +23,16 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+enum class MasterDeletionFilter(val label: String) {
+    ALL("All Items"),
+    ACTIVE_ONLY("Active on Device"),
+    DELETED_LOCALLY("Deleted Locally")
+}
+
 class MasterConsoleViewModel(
-    private val vaultRepository: VaultRepository
+    private val vaultRepository: VaultRepository,
+    private val securityPreferences: SecurityPreferences,
+    private val vaultRelayClient: VaultRelayClient
 ) : ViewModel() {
 
     private val _selectedDeviceId = MutableStateFlow<String?>(null)
@@ -30,11 +44,21 @@ class MasterConsoleViewModel(
     private val _selectedFolderFilter = MutableStateFlow<String?>(null)
     val selectedFolderFilter: StateFlow<String?> = _selectedFolderFilter.asStateFlow()
 
+    private val _deletionFilter = MutableStateFlow(MasterDeletionFilter.ALL)
+    val deletionFilter: StateFlow<MasterDeletionFilter> = _deletionFilter.asStateFlow()
+
     private val _selectedGalleryIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedGalleryIds: StateFlow<Set<Long>> = _selectedGalleryIds.asStateFlow()
 
+    private val thumbCache = mutableMapOf<String, Bitmap>()
+    private val _thumbVersion = MutableStateFlow(0)
+    val thumbVersion: StateFlow<Int> = _thumbVersion.asStateFlow()
+
     private val _events = MutableSharedFlow<String>()
     val events = _events.asSharedFlow()
+
+    val securityState: StateFlow<SecuritySettingsState> = securityPreferences.state
+    val relayState: StateFlow<RelayState> = vaultRelayClient.relayState
 
     val devices: StateFlow<List<PairedDeviceEntity>> = vaultRepository.observePairedDevices()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
@@ -60,6 +84,7 @@ class MasterConsoleViewModel(
         _selectedDeviceId.value = deviceId
         _activeTab.value = 0
         _selectedFolderFilter.value = null
+        _deletionFilter.value = MasterDeletionFilter.ALL
         _selectedGalleryIds.value = emptySet()
     }
 
@@ -72,6 +97,10 @@ class MasterConsoleViewModel(
         _selectedFolderFilter.value = folder
     }
 
+    fun setDeletionFilter(filter: MasterDeletionFilter) {
+        _deletionFilter.value = filter
+    }
+
     fun toggleGallerySelection(itemId: Long) {
         val current = _selectedGalleryIds.value
         _selectedGalleryIds.value = if (itemId in current) current - itemId else current + itemId
@@ -79,6 +108,74 @@ class MasterConsoleViewModel(
 
     fun clearGallerySelection() {
         _selectedGalleryIds.value = emptySet()
+    }
+
+    fun setMasterExclusionRetainRemote(retain: Boolean) {
+        securityPreferences.setMasterExclusionRetainRemote(retain)
+        viewModelScope.launch {
+            _events.emit(
+                if (retain) "No-Cascade Retention ON: Local deletes mark 'Deleted Locally' & preserve Master copy"
+                else "No-Cascade Retention OFF: Local permanent deletes also clear Master backup"
+            )
+        }
+    }
+
+    fun setAutoSyncOnLockEnabled(enabled: Boolean) {
+        securityPreferences.setAutoSyncOnLockEnabled(enabled)
+        viewModelScope.launch {
+            _events.emit(
+                if (enabled) "WorkManager Background Auto-Sync enabled"
+                else "WorkManager Background Auto-Sync paused"
+            )
+        }
+    }
+
+    fun connectRelay(url: String) {
+        vaultRelayClient.connect(url)
+        viewModelScope.launch {
+            _events.emit("Relay endpoint updated: ${url.trim()}")
+        }
+    }
+
+    fun fetchMetadataViaRelay(device: PairedDeviceEntity) {
+        if (!device.consentGranted) {
+            viewModelScope.launch {
+                _events.emit("Enable opt-in consent on ${device.deviceName} before fetching via Relay")
+            }
+            return
+        }
+        viewModelScope.launch {
+            val res = vaultRepository.fetchMetadataViaRelay(device.deviceId)
+            res.fold(
+                onSuccess = { items ->
+                    val deletedCount = items.count { it.deletedLocally }
+                    _events.emit(
+                        "Relay synced ${items.size} metadata & thumbnail(s) ($deletedCount Deleted Locally) · Raw video stream blocked"
+                    )
+                },
+                onFailure = { err ->
+                    _events.emit(err.message ?: "Relay metadata fetch failed")
+                }
+            )
+        }
+    }
+
+    fun getCachedThumbnail(item: CompanionMediaEntity): Bitmap? {
+        if (item.thumbnailPreviewPath.isBlank()) return null
+        return thumbCache[item.thumbnailPreviewPath]?.takeUnless { it.isRecycled }
+    }
+
+    fun loadThumbnail(item: CompanionMediaEntity) {
+        val path = item.thumbnailPreviewPath
+        if (path.isBlank()) return
+        if (thumbCache[path]?.isRecycled == false) return
+        viewModelScope.launch {
+            val bmp = vaultRepository.decryptCompanionThumbnailBitmap(item)
+            if (bmp != null) {
+                thumbCache[path] = bmp
+                _thumbVersion.value++
+            }
+        }
     }
 
     fun pairNewDevice(name: String, model: String, onDone: (String?) -> Unit) {
@@ -158,7 +255,12 @@ class MasterConsoleViewModel(
     fun remoteDeleteItem(device: PairedDeviceEntity, item: CompanionMediaEntity) {
         viewModelScope.launch {
             vaultRepository.remoteDeleteCompanionItem(device.deviceId, item.id)
-            _events.emit("Shredded '${item.title}' from vault_remote/${device.deviceId}")
+            _events.emit("Shredded '${item.title}' from Master Vault (${device.deviceName})")
         }
+    }
+
+    override fun onCleared() {
+        SecureActivityGuard.wipeBitmapCache(thumbCache)
+        super.onCleared()
     }
 }

@@ -4,8 +4,9 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * Clean TLS-backed multi-device vault sync contract for the opt-in Master Console.
- * Enforces per-device namespace isolation (`vault_remote/<deviceId>`), explicit consent
- * flags on each paired device, and versioned key rotation metadata.
+ * Enforces per-device namespace isolation (`vault_remote/<deviceId>`), persistent
+ * no-cascade retention tracking (`deletedLocally`), explicit consent flags, and
+ * versioned key rotation metadata.
  */
 interface RemoteVaultSyncRepository {
     fun observeDevices(userId: String): Flow<List<DeviceRecord>>
@@ -36,7 +37,16 @@ interface RemoteVaultSyncRepository {
         sizeBytes: Long,
         keyVersion: Long,
         sourceType: String,
-        removedFromPublicGallery: Boolean
+        removedFromPublicGallery: Boolean,
+        remoteSyncId: String = "",
+        isVideo: Boolean = false,
+        thumbnailBase64Preview: String = ""
+    ): Result<Unit>
+
+    suspend fun markItemDeletedLocally(
+        deviceId: String,
+        remoteSyncId: String,
+        deletedAtMs: Long
     ): Result<Unit>
 
     suspend fun createGalleryRequest(

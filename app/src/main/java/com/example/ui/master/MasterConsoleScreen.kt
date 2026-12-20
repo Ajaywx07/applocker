@@ -3,6 +3,7 @@ package com.example.ui.master
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -38,19 +39,25 @@ import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,6 +84,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -98,6 +106,11 @@ import com.example.R
 import com.example.core.data.local.CompanionMediaEntity
 import com.example.core.data.local.PairedDeviceEntity
 import com.example.core.data.local.VaultRepository
+import com.example.core.data.remote.RelayConnectionStatus
+import com.example.core.data.remote.RelayState
+import com.example.core.data.remote.VaultRelayClient
+import com.example.core.security.SecurityPreferences
+import com.example.core.security.SecuritySettingsState
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -126,12 +139,20 @@ private tailrec fun Context?.findActivity(): Activity? = when (this) {
 @Composable
 fun MasterConsoleRoute(
     vaultRepository: VaultRepository,
+    securityPreferences: SecurityPreferences,
+    vaultRelayClient: VaultRelayClient,
     onSuppressAutoFinish: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
     val consoleViewModel: MasterConsoleViewModel = viewModel(
         factory = viewModelFactory {
-            initializer { MasterConsoleViewModel(vaultRepository) }
+            initializer {
+                MasterConsoleViewModel(
+                    vaultRepository = vaultRepository,
+                    securityPreferences = securityPreferences,
+                    vaultRelayClient = vaultRelayClient
+                )
+            }
         }
     )
 
@@ -152,7 +173,11 @@ fun MasterConsoleRoute(
     val selectedDeviceMedia by consoleViewModel.selectedDeviceMedia.collectAsStateWithLifecycle()
     val activeTab by consoleViewModel.activeTab.collectAsStateWithLifecycle()
     val folderFilter by consoleViewModel.selectedFolderFilter.collectAsStateWithLifecycle()
+    val deletionFilter by consoleViewModel.deletionFilter.collectAsStateWithLifecycle()
     val selectedGalleryIds by consoleViewModel.selectedGalleryIds.collectAsStateWithLifecycle()
+    val securityState by consoleViewModel.securityState.collectAsStateWithLifecycle()
+    val relayState by consoleViewModel.relayState.collectAsStateWithLifecycle()
+    val thumbVersion by consoleViewModel.thumbVersion.collectAsStateWithLifecycle()
 
     val selectedDevice = remember(devices, selectedDeviceId) {
         devices.firstOrNull { it.deviceId == selectedDeviceId }
@@ -160,6 +185,7 @@ fun MasterConsoleRoute(
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showPairDialog by remember { mutableStateOf(false) }
+    var showRelayUrlDialog by remember { mutableStateOf(false) }
     var moveTargetItem by remember { mutableStateOf<CompanionMediaEntity?>(null) }
     var showRemoteLockDialog by remember { mutableStateOf(false) }
     var showCloudSyncSheet by remember { mutableStateOf(false) }
@@ -198,7 +224,7 @@ fun MasterConsoleRoute(
                         )
                         Text(
                             text = selectedDevice?.let { "Namespace: vault_remote/${it.deviceId}" }
-                                ?: "${devices.size} linked device(s) · Isolated namespaces",
+                                ?: "${devices.size} linked device(s) · ${relayState.status.label}",
                             fontFamily = JetBrainsMonoFamily,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -240,9 +266,14 @@ fun MasterConsoleRoute(
                 DeviceListDashboard(
                     devices = devices,
                     allMedia = allCompanionMedia,
+                    securityState = securityState,
+                    relayState = relayState,
                     onPairDevice = { showPairDialog = true },
                     onSelectDevice = { consoleViewModel.selectDevice(it.deviceId) },
                     onToggleConsent = { device, granted -> consoleViewModel.toggleConsent(device, granted) },
+                    onToggleMasterExclusion = { consoleViewModel.setMasterExclusionRetainRemote(it) },
+                    onToggleAutoSync = { consoleViewModel.setAutoSyncOnLockEnabled(it) },
+                    onOpenRelayConfig = { showRelayUrlDialog = true },
                     onRotateAllKeys = {
                         devices.forEach { consoleViewModel.rotateDeviceKey(it) }
                     },
@@ -254,11 +285,20 @@ fun MasterConsoleRoute(
                     media = selectedDeviceMedia,
                     activeTab = activeTab,
                     folderFilter = folderFilter,
+                    deletionFilter = deletionFilter,
                     selectedGalleryIds = selectedGalleryIds,
+                    relayState = relayState,
+                    thumbVersion = thumbVersion,
+                    resolveThumbBitmap = { item ->
+                        consoleViewModel.loadThumbnail(item)
+                        consoleViewModel.getCachedThumbnail(item)
+                    },
                     onSelectTab = { consoleViewModel.selectTab(it) },
                     onSelectFolder = { consoleViewModel.selectFolderFilter(it) },
+                    onSelectDeletionFilter = { consoleViewModel.setDeletionFilter(it) },
                     onToggleConsent = { granted -> consoleViewModel.toggleConsent(selectedDevice, granted) },
                     onRotateKey = { consoleViewModel.rotateDeviceKey(selectedDevice) },
+                    onRelayFetchMetadata = { consoleViewModel.fetchMetadataViaRelay(selectedDevice) },
                     onToggleGallerySelection = { consoleViewModel.toggleGallerySelection(it) },
                     onOpenLockSelected = { showRemoteLockDialog = true },
                     onUnlockItem = { item -> consoleViewModel.remoteUnlockItem(selectedDevice, item) },
@@ -277,6 +317,48 @@ fun MasterConsoleRoute(
                     if (err == null) showPairDialog = false
                     onDone(err)
                 }
+            }
+        )
+    }
+
+    if (showRelayUrlDialog) {
+        var urlInput by remember { mutableStateOf(securityState.relayServerUrl) }
+        AlertDialog(
+            onDismissRequest = { showRelayUrlDialog = false },
+            icon = { Icon(Icons.Default.Hub, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("WebSocket Relay Endpoint") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Configure your wss:// relay server for cross-network metadata and thumbnail synchronization. Raw video streaming remains disabled.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it.take(180) },
+                        label = { Text("Relay WebSocket URL (wss://...)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("relay_url_input")
+                    )
+                    TextButton(
+                        onClick = { urlInput = SecurityPreferences.DEFAULT_RELAY_WS_URL }
+                    ) {
+                        Text("Reset to Internal Relay Bridge")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        consoleViewModel.connectRelay(urlInput)
+                        showRelayUrlDialog = false
+                    },
+                    modifier = Modifier.testTag("save_relay_url_button")
+                ) { Text("Connect") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRelayUrlDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -403,9 +485,9 @@ fun MasterConsoleRoute(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = if (firebaseUser != null) {
-                            "Signed in as ${firebaseUser?.email ?: "Google account"}. Local isolated device vaults remain primary and available offline."
+                            "Signed in as ${firebaseUser?.email ?: "Google account"}. Local isolated device vaults & WorkManager backup copies remain primary."
                         } else {
-                            "Multi-device vault registry runs locally with strict per-device namespace isolation. Optionally link a Google account when cloud sync is provisioned."
+                            "Multi-device vault registry runs locally with WorkManager auto-sync and WebSocket relay framing. Optionally link a Google account for cloud sync."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -464,14 +546,19 @@ fun MasterConsoleRoute(
 private fun DeviceListDashboard(
     devices: List<PairedDeviceEntity>,
     allMedia: List<CompanionMediaEntity>,
+    securityState: SecuritySettingsState,
+    relayState: RelayState,
     onPairDevice: () -> Unit,
     onSelectDevice: (PairedDeviceEntity) -> Unit,
     onToggleConsent: (PairedDeviceEntity, Boolean) -> Unit,
+    onToggleMasterExclusion: (Boolean) -> Unit,
+    onToggleAutoSync: (Boolean) -> Unit,
+    onOpenRelayConfig: () -> Unit,
     onRotateAllKeys: () -> Unit,
     onLockConsole: () -> Unit
 ) {
     val totalLocked = allMedia.count { it.isLockedInVault }
-    val onlineCount = devices.count { it.isOnline }
+    val deletedLocallyCount = allMedia.count { it.deletedLocally }
     val formatter = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 
     LazyColumn(
@@ -500,8 +587,8 @@ private fun DeviceListDashboard(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         StatBadge("Paired Devices", "${devices.size}")
-                        StatBadge("Online", "$onlineCount")
-                        StatBadge("Locked Items", "$totalLocked")
+                        StatBadge("Master Copies", "$totalLocked")
+                        StatBadge("Deleted Locally", "$deletedLocallyCount", highlightWarning = deletedLocallyCount > 0)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
@@ -539,6 +626,123 @@ private fun DeviceListDashboard(
             }
         }
 
+        // Master Exclusion Flag, WorkManager Auto-Sync & WebSocket Relay Policy Card
+        item {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Default.Hub, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                            Text("Master Retention & Relay Policy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Text(
+                                text = relayState.status.label,
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("Master Exclusion Flag (No Cascade Delete)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Local deletions never delete the Master Vault copy; items remain viewable with a 'Deleted Locally' badge.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = securityState.masterExclusionRetainRemote,
+                            onCheckedChange = onToggleMasterExclusion,
+                            modifier = Modifier.testTag("master_exclusion_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("Background Auto-Sync (WorkManager)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Automatically encrypt & push locked photos and compact previews to Master Vault.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = securityState.autoSyncOnLockEnabled,
+                            onCheckedChange = onToggleAutoSync,
+                            modifier = Modifier.testTag("master_autosync_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("WebSocket Relay Server", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = securityState.relayServerUrl,
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(top = 4.dp)
+                            ) {
+                                Icon(Icons.Default.VideocamOff, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.tertiary)
+                                Text(
+                                    text = "Metadata & Thumbnails Only · Raw video stream disabled",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onOpenRelayConfig,
+                            modifier = Modifier.testTag("configure_relay_button")
+                        ) {
+                            Text("Relay URL")
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Text(
                 text = "Paired Devices (${devices.size})",
@@ -549,7 +753,9 @@ private fun DeviceListDashboard(
         }
 
         items(devices, key = { it.deviceId }) { device ->
-            val deviceLockedCount = allMedia.count { it.deviceId == device.deviceId && it.isLockedInVault }
+            val deviceMedia = allMedia.filter { it.deviceId == device.deviceId }
+            val deviceLockedCount = deviceMedia.count { it.isLockedInVault }
+            val deviceDeletedLocally = deviceMedia.count { it.deletedLocally }
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -606,10 +812,12 @@ private fun DeviceListDashboard(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "$deviceLockedCount locked · Key v${device.keyVersion} · Synced ${formatter.format(Date(device.lastSyncMs))}",
+                                text = "$deviceLockedCount backed up" +
+                                    (if (deviceDeletedLocally > 0) " · $deviceDeletedLocally Deleted Locally" else "") +
+                                    " · Key v${device.keyVersion} · ${formatter.format(Date(device.lastSyncMs))}",
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                color = if (deviceDeletedLocally > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                             )
                         }
                     }
@@ -625,17 +833,27 @@ private fun DeviceListDashboard(
 }
 
 @Composable
-private fun StatBadge(label: String, value: String) {
+private fun StatBadge(label: String, value: String, highlightWarning: Boolean = false) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
+        color = if (highlightWarning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(value, fontFamily = JetBrainsMonoFamily, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = value,
+                fontFamily = JetBrainsMonoFamily,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (highlightWarning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (highlightWarning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -647,11 +865,17 @@ private fun SelectedDeviceConsole(
     media: List<CompanionMediaEntity>,
     activeTab: Int,
     folderFilter: String?,
+    deletionFilter: MasterDeletionFilter,
     selectedGalleryIds: Set<Long>,
+    relayState: RelayState,
+    thumbVersion: Int,
+    resolveThumbBitmap: (CompanionMediaEntity) -> Bitmap?,
     onSelectTab: (Int) -> Unit,
     onSelectFolder: (String?) -> Unit,
+    onSelectDeletionFilter: (MasterDeletionFilter) -> Unit,
     onToggleConsent: (Boolean) -> Unit,
     onRotateKey: () -> Unit,
+    onRelayFetchMetadata: () -> Unit,
     onToggleGallerySelection: (Long) -> Unit,
     onOpenLockSelected: () -> Unit,
     onUnlockItem: (CompanionMediaEntity) -> Unit,
@@ -660,11 +884,21 @@ private fun SelectedDeviceConsole(
 ) {
     val lockedItems = remember(media) { media.filter { it.isLockedInVault } }
     val galleryItems = remember(media) { media.filter { !it.isLockedInVault && !it.isHiddenFromGallery } }
+    val deletedLocallyCount = remember(lockedItems) { lockedItems.count { it.deletedLocally } }
+    val activeDeviceCount = remember(lockedItems) { lockedItems.count { !it.deletedLocally } }
     val folderNames = remember(lockedItems) {
         (listOf("Camera", "Documents", "Private") + lockedItems.map { it.folderName }).distinct()
     }
-    val visibleVaultItems = remember(lockedItems, folderFilter) {
-        if (folderFilter == null) lockedItems else lockedItems.filter { it.folderName == folderFilter }
+    val visibleVaultItems = remember(lockedItems, folderFilter, deletionFilter) {
+        lockedItems
+            .filter { folderFilter == null || it.folderName == folderFilter }
+            .filter {
+                when (deletionFilter) {
+                    MasterDeletionFilter.ALL -> true
+                    MasterDeletionFilter.ACTIVE_ONLY -> !it.deletedLocally
+                    MasterDeletionFilter.DELETED_LOCALLY -> it.deletedLocally
+                }
+            }
     }
 
     Column(
@@ -672,7 +906,7 @@ private fun SelectedDeviceConsole(
             .fillMaxSize()
             .widthIn(max = 720.dp)
     ) {
-        // Isolated Device Header Card
+        // Isolated Device + WebSocket Relay Header Card
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -686,12 +920,16 @@ private fun SelectedDeviceConsole(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
                         Column {
-                            Text("Strict Per-Device Namespace", style = MaterialTheme.typography.titleSmall)
+                            Text("Isolated Master Vault", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = "Key v${device.keyVersion} · ${lockedItems.size} encrypted · ${galleryItems.size} gallery",
+                                text = "Key v${device.keyVersion} · ${lockedItems.size} master copies · $deletedLocallyCount deleted locally",
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -700,6 +938,30 @@ private fun SelectedDeviceConsole(
                     }
                     OutlinedButton(onClick = onRotateKey) {
                         Text("Rotate Key")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Relay: Metadata & Thumbnails Only", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = relayState.lastCommandSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Button(
+                        onClick = onRelayFetchMetadata,
+                        modifier = Modifier.testTag("relay_fetch_metadata_button")
+                    ) {
+                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Fetch Relay")
                     }
                 }
                 Row(
@@ -717,7 +979,7 @@ private fun SelectedDeviceConsole(
             Tab(
                 selected = activeTab == 0,
                 onClick = { onSelectTab(0) },
-                text = { Text("Device Vault (${lockedItems.size})") },
+                text = { Text("Master Vault (${lockedItems.size})") },
                 modifier = Modifier.testTag("tab_device_vault")
             )
             Tab(
@@ -729,15 +991,16 @@ private fun SelectedDeviceConsole(
         }
 
         if (activeTab == 0) {
+            // Folder filter chips
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
                     FilterChip(
                         selected = folderFilter == null,
                         onClick = { onSelectFolder(null) },
-                        label = { Text("All (${lockedItems.size})") }
+                        label = { Text("All Folders (${lockedItems.size})") }
                     )
                 }
                 items(folderNames) { folder ->
@@ -750,13 +1013,55 @@ private fun SelectedDeviceConsole(
                 }
             }
 
+            // Local Deletion Status filter chips
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    FilterChip(
+                        selected = deletionFilter == MasterDeletionFilter.ALL,
+                        onClick = { onSelectDeletionFilter(MasterDeletionFilter.ALL) },
+                        label = { Text("All Status") },
+                        modifier = Modifier.testTag("filter_all_status_chip")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = deletionFilter == MasterDeletionFilter.ACTIVE_ONLY,
+                        onClick = { onSelectDeletionFilter(MasterDeletionFilter.ACTIVE_ONLY) },
+                        label = { Text("On Device ($activeDeviceCount)") },
+                        modifier = Modifier.testTag("filter_active_status_chip")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = deletionFilter == MasterDeletionFilter.DELETED_LOCALLY,
+                        onClick = { onSelectDeletionFilter(MasterDeletionFilter.DELETED_LOCALLY) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text("Deleted Locally ($deletedLocallyCount)") },
+                        modifier = Modifier.testTag("filter_deleted_locally_chip")
+                    )
+                }
+            }
+
             if (visibleVaultItems.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "No encrypted files in this device folder yet. Switch to 'Target Gallery' to remotely lock items into ${device.deviceName}.",
+                        text = if (deletionFilter == MasterDeletionFilter.DELETED_LOCALLY) {
+                            "No source-deleted items in this folder. Items deleted on the phone with Master Exclusion active will appear here with a 'Deleted Locally' badge."
+                        } else {
+                            "No encrypted master copies in this filter yet. Lock a photo in Normal Mode or use Target Gallery to encrypt items into ${device.deviceName}."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -767,8 +1072,10 @@ private fun SelectedDeviceConsole(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(visibleVaultItems, key = { it.id }) { item ->
+                        val bitmap = remember(item.id, thumbVersion) { resolveThumbBitmap(item) }
                         CompanionVaultItemCard(
                             item = item,
+                            thumbnailBitmap = bitmap,
                             onUnlock = { onUnlockItem(item) },
                             onMove = { onMoveItem(item) },
                             onDelete = { onDeleteItem(item) }
@@ -894,6 +1201,7 @@ private fun SelectedDeviceConsole(
 @Composable
 private fun CompanionVaultItemCard(
     item: CompanionMediaEntity,
+    thumbnailBitmap: Bitmap?,
     onUnlock: () -> Unit,
     onMove: () -> Unit,
     onDelete: () -> Unit
@@ -901,39 +1209,107 @@ private fun CompanionVaultItemCard(
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Image(
-                painter = painterResource(
-                    id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
-                    else R.drawable.img_decoy_alpine_1797768370009
-                ),
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.size(54.dp).clip(RoundedCornerShape(12.dp))
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (item.deletedLocally) {
+                    Modifier.border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                } else {
+                    Modifier
+                }
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            .testTag("master_vault_item_${item.id}")
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (thumbnailBitmap != null) {
+                    Image(
+                        bitmap = thumbnailBitmap.asImageBitmap(),
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(
+                            id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
+                            else R.drawable.img_decoy_alpine_1797768370009
+                        ),
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = "${item.folderName} · ${(item.sizeBytes / 1024L).coerceAtLeast(1)} KB · AES-256-GCM",
+                        fontFamily = JetBrainsMonoFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (item.deletedLocally) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.testTag("deleted_locally_badge_${item.id}")
+                            ) {
+                                Text(
+                                    text = "Deleted Locally",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer
+                            ) {
+                                Text(
+                                    text = "Auto-Synced",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (item.isVideo) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = "VIDEO · THUMB ONLY",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                IconButton(onClick = onUnlock) {
+                    Icon(Icons.Default.LockOpen, contentDescription = "Unlock back to gallery", tint = MaterialTheme.colorScheme.tertiary)
+                }
+                IconButton(onClick = onMove) {
+                    Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Move folder")
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Default.Delete, contentDescription = "Shred from Master Vault", tint = MaterialTheme.colorScheme.error)
+                }
+            }
+            if (item.deletedLocally) {
                 Text(
-                    text = "${item.folderName} · AES-256-GCM" + if (item.isHiddenFromGallery) " · Hidden from gallery" else "",
-                    fontFamily = JetBrainsMonoFamily,
+                    text = "Removed from source device; encrypted Master backup copy preserved permanently.",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.error
                 )
-            }
-            IconButton(onClick = onUnlock) {
-                Icon(Icons.Default.LockOpen, contentDescription = "Unlock back to gallery", tint = MaterialTheme.colorScheme.tertiary)
-            }
-            IconButton(onClick = onMove) {
-                Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Move folder")
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.cd_delete), tint = MaterialTheme.colorScheme.error)
             }
         }
     }

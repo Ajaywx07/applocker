@@ -18,8 +18,14 @@ interface VaultDao {
     @Query("SELECT * FROM vault_media")
     suspend fun getAllMediaSnapshot(): List<VaultMediaEntity>
 
+    @Query("SELECT * FROM vault_media WHERE id = :id LIMIT 1")
+    suspend fun getMediaById(id: Long): VaultMediaEntity?
+
     @Query("SELECT COUNT(*) FROM vault_media")
     suspend fun countAllMedia(): Int
+
+    @Query("UPDATE vault_media SET syncStatus = :status, lastSyncedAtMs = :syncedAtMs WHERE id = :id")
+    suspend fun updateSyncStatus(id: Long, status: String, syncedAtMs: Long?)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMedia(item: VaultMediaEntity): Long
@@ -109,6 +115,9 @@ interface CalcHistoryDao {
     @Query("SELECT * FROM companion_media WHERE deviceId = :deviceId ORDER BY updatedAtMs DESC")
     fun observeCompanionMediaForDevice(deviceId: String): Flow<List<CompanionMediaEntity>>
 
+    @Query("SELECT * FROM companion_media WHERE deviceId = :deviceId ORDER BY updatedAtMs DESC")
+    suspend fun getCompanionMediaForDeviceSnapshot(deviceId: String): List<CompanionMediaEntity>
+
     @Query("SELECT * FROM companion_media ORDER BY updatedAtMs DESC")
     fun observeAllCompanionMedia(): Flow<List<CompanionMediaEntity>>
 
@@ -135,6 +144,45 @@ interface CalcHistoryDao {
 
     @Query("UPDATE companion_media SET folderName = :folderName, updatedAtMs = :now WHERE id = :id AND deviceId = :deviceId")
     suspend fun moveCompanionMediaFolder(id: Long, deviceId: String, folderName: String, now: Long)
+
+    @Query("SELECT * FROM companion_media WHERE deviceId = :deviceId AND id = :id LIMIT 1")
+    suspend fun getCompanionMediaById(deviceId: String, id: Long): CompanionMediaEntity?
+
+    @Query("SELECT * FROM companion_media WHERE deviceId = :deviceId AND remoteSyncId = :remoteSyncId LIMIT 1")
+    suspend fun findCompanionBySyncId(deviceId: String, remoteSyncId: String): CompanionMediaEntity?
+
+    @Query(
+        "UPDATE companion_media SET deletedLocally = 1, deletedLocallyAtMs = :deletedAtMs, " +
+            "syncState = 'DELETED_LOCALLY', isHiddenFromGallery = 1, updatedAtMs = :deletedAtMs " +
+            "WHERE deviceId = :deviceId AND remoteSyncId = :remoteSyncId"
+    )
+    suspend fun markCompanionDeletedLocally(deviceId: String, remoteSyncId: String, deletedAtMs: Long)
+
+    @Query(
+        "UPDATE companion_media SET deletedLocally = 0, deletedLocallyAtMs = NULL, " +
+            "syncState = 'SYNCED', updatedAtMs = :now " +
+            "WHERE deviceId = :deviceId AND remoteSyncId = :remoteSyncId"
+    )
+    suspend fun restoreCompanionFromDeletedLocally(deviceId: String, remoteSyncId: String, now: Long)
+
+    @Query(
+        "UPDATE companion_media SET title = :title, folderName = :folderName, mimeType = :mimeType, " +
+            "isVideo = :isVideo, sizeBytes = :sizeBytes, isLockedInVault = 1, isHiddenFromGallery = 1, " +
+            "deletedLocally = 0, deletedLocallyAtMs = NULL, syncState = 'SYNCED', " +
+            "encryptedBackupPath = :encryptedBackupPath, thumbnailPreviewPath = :thumbnailPreviewPath, " +
+            "updatedAtMs = :updatedAtMs WHERE id = :id"
+    )
+    suspend fun refreshSyncedCompanionMedia(
+        id: Long,
+        title: String,
+        folderName: String,
+        mimeType: String,
+        isVideo: Boolean,
+        sizeBytes: Long,
+        encryptedBackupPath: String,
+        thumbnailPreviewPath: String,
+        updatedAtMs: Long
+    )
 
     @Query("DELETE FROM companion_media WHERE id = :id AND deviceId = :deviceId")
     suspend fun deleteCompanionMedia(id: Long, deviceId: String)

@@ -109,4 +109,129 @@ class RubiVaultCoreTest {
             com.example.core.security.LauncherAliasOption.GF_COUPLE
         )
     }
+
+    @Test
+    fun `workmanager sync scheduler builds and enqueues auto sync and deletion jobs`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val config = androidx.work.Configuration.Builder().build()
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(context, config)
+
+        val syncReq = com.example.core.sync.VaultSyncScheduler.buildMediaSyncRequest(42L, "sync_id_42")
+        assertTrue(syncReq.tags.contains(com.example.core.sync.VaultSyncScheduler.TAG_AUTO_SYNC))
+        assertEquals(
+            com.example.core.sync.VaultAutoSyncWorker.ACTION_SYNC_LOCKED_MEDIA,
+            syncReq.workSpec.input.getString(com.example.core.sync.VaultAutoSyncWorker.KEY_ACTION)
+        )
+
+        val delReq = com.example.core.sync.VaultSyncScheduler.buildDeletionTrackingRequest("sync_id_42", 123456L)
+        assertTrue(delReq.tags.contains(com.example.core.sync.VaultSyncScheduler.TAG_DELETION_SYNC))
+        assertEquals(
+            com.example.core.sync.VaultAutoSyncWorker.ACTION_MARK_DELETED_LOCALLY,
+            delReq.workSpec.input.getString(com.example.core.sync.VaultAutoSyncWorker.KEY_ACTION)
+        )
+
+        com.example.core.sync.VaultSyncScheduler.enqueueMediaSync(context, 42L, "sync_id_42")
+        val workInfos = androidx.work.WorkManager.getInstance(context)
+            .getWorkInfosByTag(com.example.core.sync.VaultSyncScheduler.TAG_AUTO_SYNC)
+            .get()
+        assertTrue(workInfos.isNotEmpty())
+    }
+
+    @Test
+    fun `no cascade deletion marks companion item Deleted Locally instead of removing copy`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val deviceId = container.securityPreferences.state.value.deviceId
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            dao.upsertPairedDevice(
+                com.example.core.data.local.PairedDeviceEntity(
+                    deviceId = deviceId,
+                    deviceName = "This Device",
+                    modelName = "Test Phone"
+                )
+            )
+            val syncId = "sync_test_no_cascade_01"
+            dao.insertCompanionMedia(
+                com.example.core.data.local.CompanionMediaEntity(
+                    deviceId = deviceId,
+                    title = "Secret_Sunset.jpg",
+                    folderName = "Camera",
+                    sizeBytes = 20480L,
+                    isLockedInVault = true,
+                    isHiddenFromGallery = true,
+                    remoteSyncId = syncId,
+                    deletedLocally = false,
+                    syncState = "SYNCED"
+                )
+            )
+
+            // Default Master Exclusion Flag is ON -> local delete marks Deleted Locally without erasing record
+            container.securityPreferences.setMasterExclusionRetainRemote(true)
+            val retainResult = container.vaultRepository.applyLocalDeletionTracking(syncId, 999999L)
+            assertTrue(retainResult.isSuccess)
+            val retainedItem = dao.findCompanionBySyncId(deviceId, syncId)
+            assertTrue(retainedItem != null)
+            assertTrue(retainedItem!!.deletedLocally)
+            assertEquals("DELETED_LOCALLY", retainedItem.syncState)
+            assertEquals(999999L, retainedItem.deletedLocallyAtMs)
+
+            // Opting out of Master Exclusion allows cascade deletion
+            container.securityPreferences.setMasterExclusionRetainRemote(false)
+            val cascadeResult = container.vaultRepository.applyLocalDeletionTracking(syncId, 1000000L)
+            assertTrue(cascadeResult.isSuccess)
+            val deletedItem = dao.findCompanionBySyncId(deviceId, syncId)
+            assertEquals(null, deletedItem)
+        }
+
+    @Test
+    fun `relay client enforces metadata only transfer and blocks raw video streaming`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val deviceId = container.securityPreferences.state.value.deviceId
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            dao.insertCompanionMedia(
+                com.example.core.data.local.CompanionMediaEntity(
+                    deviceId = deviceId,
+                    title = "Vacation_Clip.mp4",
+                    folderName = "Videos",
+                    mimeType = "video/mp4",
+                    isVideo = true,
+                    sizeBytes = 15_000_000L,
+                    isLockedInVault = true,
+                    remoteSyncId = "sync_video_01",
+                    deletedLocally = true,
+                    deletedLocallyAtMs = 77777L,
+                    syncState = "DELETED_LOCALLY"
+                )
+            )
+
+            // Raw video streaming over relay must be rejected
+            val streamAttempt = container.vaultRelayClient.requestRawVideoStream(deviceId, "sync_video_01")
+            assertTrue(streamAttempt.isFailure)
+            assertTrue(streamAttempt.exceptionOrNull() is SecurityException)
+
+            // Oversized thumbnail exceeding 64KB cap must be rejected
+            val oversizedRes = com.example.core.data.remote.RelayTransferPolicy.validateCommandAndPayload(
+                commandType = com.example.core.data.remote.RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA,
+                isVideo = true,
+                thumbnailBytesSize = com.example.core.data.remote.RelayTransferPolicy.MAX_THUMBNAIL_BYTES + 1,
+                requestsRawStream = false
+            )
+            assertTrue(oversizedRes.isFailure)
+
+            // Metadata + thumbnail fetch must succeed and preserve Deleted Locally flag
+            val metaRes = container.vaultRepository.fetchMetadataViaRelay(deviceId)
+            assertTrue(metaRes.isSuccess)
+            val metas = metaRes.getOrThrow()
+            val clipMeta = metas.first { it.remoteSyncId == "sync_video_01" }
+            assertTrue(clipMeta.isVideo)
+            assertTrue(clipMeta.deletedLocally)
+            assertTrue(clipMeta.rawStreamBlocked)
+        }
 }
