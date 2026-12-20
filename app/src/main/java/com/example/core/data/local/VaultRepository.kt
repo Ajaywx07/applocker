@@ -204,6 +204,19 @@ class VaultRepository(
         }
     }
 
+    suspend fun deleteOriginalsAfterEncrypt(sourceUris: List<Uri>): com.example.core.security.DeleteOriginalsResult =
+        com.example.core.security.MediaStoreDeleteHelper.deleteOriginalsAfterEncrypt(context, sourceUris)
+
+    suspend fun recordDeletedOriginalsAudit(mode: VaultMode, count: Int) = withContext(Dispatchers.IO) {
+        if (count <= 0) return@withContext
+        databaseSwitcher.getDatabase(mode).vaultDao().insertAuditLog(
+            AuditLogEntity(
+                eventType = "DELETE_ORIGINAL",
+                summary = "Deleted $count original file(s) from public Gallery / MediaStore after encryption"
+            )
+        )
+    }
+
     suspend fun decryptThumbnailBitmap(item: VaultMediaEntity, maxDim: Int): Bitmap? =
         withContext(Dispatchers.IO) {
             runCatching {

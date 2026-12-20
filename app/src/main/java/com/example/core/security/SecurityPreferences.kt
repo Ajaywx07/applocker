@@ -3,6 +3,8 @@ package com.example.core.security
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.annotation.DrawableRes
+import com.example.R
 import com.example.core.calculator.PinRouter
 import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.ThemeMode
@@ -21,15 +23,88 @@ enum class BiometricTargetMode(val label: String) {
     DECOY("Fake Vault")
 }
 
+enum class AliasGroup { NEUTRAL, PERSONAL }
+
 enum class LauncherAliasOption(
     val label: String,
     val subtitle: String,
-    val classNameSuffix: String
+    val classNameSuffix: String,
+    val group: AliasGroup,
+    @param:DrawableRes val previewResId: Int
 ) {
-    CALCULATOR("Calculator", "Standard scientific calculator disguise", ".CalculatorAlias"),
-    WEATHER("Weather", "Disguised label as a local weather utility", ".WeatherAlias"),
-    NOTES("Notes", "Disguised label as a minimalist notepad", ".NotesAlias"),
-    COMPASS("Compass", "Disguised label as a navigation compass", ".CompassAlias")
+    // 5 Neutral / Calculator Icons
+    CALCULATOR(
+        label = "Calculator",
+        subtitle = "Standard CalcVault ruby calculator",
+        classNameSuffix = ".CalculatorAlias",
+        group = AliasGroup.NEUTRAL,
+        previewResId = R.drawable.ic_rubivault_fg_1797768367625
+    ),
+    SCICALC(
+        label = "SciCalc",
+        subtitle = "Deep indigo fx scientific disguise",
+        classNameSuffix = ".SciCalcAlias",
+        group = AliasGroup.NEUTRAL,
+        previewResId = R.drawable.ic_alias_scicalc_img
+    ),
+    MATHPAD(
+        label = "MathPad",
+        subtitle = "Minimal emerald arithmetic grid",
+        classNameSuffix = ".MathPadAlias",
+        group = AliasGroup.NEUTRAL,
+        previewResId = R.drawable.ic_alias_mathpad_img
+    ),
+    WEATHER(
+        label = "Weather",
+        subtitle = "Sky forecast utility icon",
+        classNameSuffix = ".WeatherAlias",
+        group = AliasGroup.NEUTRAL,
+        previewResId = R.drawable.ic_alias_weather_img
+    ),
+    NOTES(
+        label = "Notes",
+        subtitle = "Warm amber minimalist notepad",
+        classNameSuffix = ".NotesAlias",
+        group = AliasGroup.NEUTRAL,
+        previewResId = R.drawable.ic_alias_notes_img
+    ),
+
+    // 5 Custom / Girlfriend-Focused Icons
+    GF_SMILE(
+        label = "Memories",
+        subtitle = "Warm smile portrait",
+        classNameSuffix = ".GfSmileAlias",
+        group = AliasGroup.PERSONAL,
+        previewResId = R.drawable.ic_alias_gf_smile_img
+    ),
+    GF_CASUAL(
+        label = "Photos",
+        subtitle = "Purple tee candid portrait",
+        classNameSuffix = ".GfCasualAlias",
+        group = AliasGroup.PERSONAL,
+        previewResId = R.drawable.ic_alias_gf_casual_img
+    ),
+    GF_CLASSIC(
+        label = "Albums",
+        subtitle = "Monochrome saree portrait",
+        classNameSuffix = ".GfClassicAlias",
+        group = AliasGroup.PERSONAL,
+        previewResId = R.drawable.ic_alias_gf_classic_img
+    ),
+    GF_FESTIVE(
+        label = "Moments",
+        subtitle = "Red & black saree smile",
+        classNameSuffix = ".GfFestiveAlias",
+        group = AliasGroup.PERSONAL,
+        previewResId = R.drawable.ic_alias_gf_festive_img
+    ),
+    GF_COUPLE(
+        label = "Sweetheart",
+        subtitle = "Couple forehead kiss portrait",
+        classNameSuffix = ".GfCoupleAlias",
+        group = AliasGroup.PERSONAL,
+        previewResId = R.drawable.ic_alias_gf_couple_img
+    )
 }
 
 data class SecuritySettingsState(

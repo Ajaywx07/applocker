@@ -2,6 +2,7 @@ package com.example.ui.vault
 
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -75,15 +76,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.security.AliasGroup
 import com.example.core.security.AliasManager
 import com.example.core.security.BiometricAuthHelper
 import com.example.core.security.BiometricTargetMode
@@ -92,6 +99,7 @@ import com.example.core.security.VaultMode
 import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ThemeMode
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -116,6 +124,7 @@ fun SettingsHubScreen(
     val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
     val intruderLogs by viewModel.intruderLogs.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
     val isDecoy = viewModel.mode == VaultMode.DECOY
     val bioAvailable = remember { BiometricAuthHelper.canAuthenticate(context) }
 
@@ -325,58 +334,61 @@ fun SettingsHubScreen(
                 // 2. Stealth & Disguise
                 item {
                     SectionCard(title = "Stealth & Disguise", icon = Icons.Default.VisibilityOff) {
-                        Text("App Icon & Launcher Disguise", style = MaterialTheme.typography.titleSmall)
+                        Text("Extended App Icon Switcher (10 Icons)", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Switches Android <activity-alias>. Launchers may take a moment to refresh icon caches.",
+                            text = "Switches Android <activity-alias> persistently across reboots. Some OEM launchers refresh home screen icons after a short delay.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                            modifier = Modifier.padding(top = 2.dp, bottom = 10.dp)
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            LauncherAliasOption.entries.forEach { alias ->
-                                val active = state.activeAlias == alias
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = if (active) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHigh
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            viewModel.setAlias(alias)
-                                            AliasManager.switchLauncherAlias(context, alias)
-                                        }
-                                        .testTag("alias_option_${alias.name.lowercase()}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(alias.label, style = MaterialTheme.typography.labelLarge)
-                                            Text(
-                                                alias.subtitle,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (active) {
-                                            Text(
-                                                text = "ACTIVE",
-                                                fontFamily = JetBrainsMonoFamily,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
+
+                        val neutralAliases = remember {
+                            LauncherAliasOption.entries.filter { it.group == AliasGroup.NEUTRAL }
+                        }
+                        val personalAliases = remember {
+                            LauncherAliasOption.entries.filter { it.group == AliasGroup.PERSONAL }
+                        }
+
+                        Text(
+                            text = "NEUTRAL & CALCULATOR (5)",
+                            fontFamily = JetBrainsMonoFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        AliasIconGrid(
+                            aliases = neutralAliases,
+                            activeAlias = state.activeAlias,
+                            onSelect = { alias ->
+                                viewModel.setAlias(alias)
+                                AliasManager.switchLauncherAlias(context, alias)
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("App icon set to '${alias.label}' (persists across reboots)")
                                 }
                             }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "CUSTOM / GIRLFRIEND PORTRAITS (5)",
+                            fontFamily = JetBrainsMonoFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        AliasIconGrid(
+                            aliases = personalAliases,
+                            activeAlias = state.activeAlias,
+                            onSelect = { alias ->
+                                viewModel.setAlias(alias)
+                                AliasManager.switchLauncherAlias(context, alias)
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("App icon set to '${alias.label}' (persists across reboots)")
+                                }
+                            }
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
                         SectionDivider()
                         SettingToggleRow(
                             title = "Fake Crash Screen",
@@ -923,6 +935,85 @@ private fun PinEditorDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AliasIconGrid(
+    aliases: List<LauncherAliasOption>,
+    activeAlias: LauncherAliasOption,
+    onSelect: (LauncherAliasOption) -> Unit
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        maxItemsInEachRow = 3
+    ) {
+        aliases.forEach { alias ->
+            val active = activeAlias == alias
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (active) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
+                    .then(
+                        if (active) {
+                            Modifier.border(
+                                width = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                                shape = RoundedCornerShape(18.dp)
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable { onSelect(alias) }
+                    .testTag("alias_option_${alias.name.lowercase()}")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = alias.previewResId),
+                        contentDescription = "${alias.label} icon",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                    )
+                    Text(
+                        text = alias.label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = if (active) "ACTIVE" else alias.subtitle,
+                        fontFamily = if (active) JetBrainsMonoFamily else null,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+        // Keep last row items balanced when a group has 5 items across 3 columns
+        if (aliases.size % 3 == 2) {
+            Spacer(modifier = Modifier.weight(1f))
+        }
+    }
+}
+
 private fun formatBytes(bytes: Long): String {
     return if (bytes >= 1024L * 1024L) {
         String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
@@ -930,3 +1021,4 @@ private fun formatBytes(bytes: Long): String {
         "${(bytes / 1024L).coerceAtLeast(if (bytes > 0L) 1L else 0L)} KB"
     }
 }
+

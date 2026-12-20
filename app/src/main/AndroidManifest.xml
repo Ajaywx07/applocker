@@ -28,7 +28,7 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.MyApplication" />
 
-        <!-- Default Active Launcher Alias (Calculator) -->
+        <!-- 1. Default Neutral Alias: Calculator -->
         <activity-alias
             android:name=".CalculatorAlias"
             android:enabled="true"
@@ -43,13 +43,43 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- Disguise Alias: Weather -->
+        <!-- 2. Neutral Alias: SciCalc -->
+        <activity-alias
+            android:name=".SciCalcAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_alias_scicalc"
+            android:roundIcon="@mipmap/ic_alias_scicalc_round"
+            android:label="@string/alias_scicalc"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 3. Neutral Alias: MathPad -->
+        <activity-alias
+            android:name=".MathPadAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_alias_mathpad"
+            android:roundIcon="@mipmap/ic_alias_mathpad_round"
+            android:label="@string/alias_mathpad"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 4. Neutral Alias: Weather -->
         <activity-alias
             android:name=".WeatherAlias"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:roundIcon="@mipmap/ic_launcher_round"
+            android:icon="@mipmap/ic_alias_weather"
+            android:roundIcon="@mipmap/ic_alias_weather_round"
             android:label="@string/alias_weather"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -58,13 +88,13 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- Disguise Alias: Notes -->
+        <!-- 5. Neutral Alias: Notes -->
         <activity-alias
             android:name=".NotesAlias"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:roundIcon="@mipmap/ic_launcher_round"
+            android:icon="@mipmap/ic_alias_notes"
+            android:roundIcon="@mipmap/ic_alias_notes_round"
             android:label="@string/alias_notes"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -73,14 +103,74 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- Disguise Alias: Compass -->
+        <!-- 6. Custom Girlfriend Alias: Memories (Smile Portrait) -->
         <activity-alias
-            android:name=".CompassAlias"
+            android:name=".GfSmileAlias"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:roundIcon="@mipmap/ic_launcher_round"
-            android:label="@string/alias_compass"
+            android:icon="@mipmap/ic_alias_gf_smile"
+            android:roundIcon="@mipmap/ic_alias_gf_smile_round"
+            android:label="@string/alias_gf_smile"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 7. Custom Girlfriend Alias: Photos (Purple Casual Portrait) -->
+        <activity-alias
+            android:name=".GfCasualAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_alias_gf_casual"
+            android:roundIcon="@mipmap/ic_alias_gf_casual_round"
+            android:label="@string/alias_gf_casual"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 8. Custom Girlfriend Alias: Albums (Classic Monochrome Portrait) -->
+        <activity-alias
+            android:name=".GfClassicAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_alias_gf_classic"
+            android:roundIcon="@mipmap/ic_alias_gf_classic_round"
+            android:label="@string/alias_gf_classic"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 9. Custom Girlfriend Alias: Moments (Festive Red Saree Portrait) -->
+        <activity-alias
+            android:name=".GfFestiveAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_alias_gf_festive"
+            android:roundIcon="@mipmap/ic_alias_gf_festive_round"
+            android:label="@string/alias_gf_festive"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 10. Custom Girlfriend Alias: Sweetheart (Couple Portrait) -->
+        <activity-alias
+            android:name=".GfCoupleAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_alias_gf_couple"
+            android:roundIcon="@mipmap/ic_alias_gf_couple_round"
+            android:label="@string/alias_gf_couple"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

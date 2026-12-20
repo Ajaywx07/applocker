@@ -1,5 +1,6 @@
 package com.example.ui.vault
 
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -13,6 +14,7 @@ import com.example.core.data.local.VaultFolderEntity
 import com.example.core.data.local.VaultMediaEntity
 import com.example.core.data.local.VaultRepository
 import com.example.core.security.BiometricTargetMode
+import com.example.core.security.DeleteOriginalsResult
 import com.example.core.security.LauncherAliasOption
 import com.example.core.security.SecureActivityGuard
 import com.example.core.security.SecurityPreferences
@@ -86,6 +88,15 @@ class VaultViewModel(
 
     private val _messages = MutableSharedFlow<String>()
     val messages = _messages.asSharedFlow()
+
+    data class PendingDeleteRequest(
+        val intentSender: IntentSender,
+        val count: Int,
+        val encryptedCount: Int
+    )
+
+    private val _deleteRequests = MutableSharedFlow<PendingDeleteRequest>()
+    val deleteRequests = _deleteRequests.asSharedFlow()
 
     val securityState: StateFlow<SecuritySettingsState> = securityPreferences.state
 
@@ -255,13 +266,56 @@ class VaultViewModel(
         if (uris.isEmpty()) return
         viewModelScope.launch {
             val targetFolder = folderOverride ?: _selectedFolderFilter.value ?: "General"
-            var successCount = 0
+            val encryptedUris = mutableListOf<Uri>()
             uris.forEach { uri ->
                 val result = vaultRepository.importMediaUri(mode, uri, targetFolder)
-                if (result.isSuccess) successCount++
+                if (result.isSuccess) {
+                    encryptedUris.add(uri)
+                }
             }
             refreshDiagnostics()
-            _messages.emit("Encrypted $successCount item(s) into '$targetFolder'")
+            if (encryptedUris.isEmpty()) {
+                _messages.emit("Unable to read selected media")
+                return@launch
+            }
+            when (val del = vaultRepository.deleteOriginalsAfterEncrypt(encryptedUris)) {
+                is DeleteOriginalsResult.DeletedDirectly -> {
+                    if (del.count > 0) {
+                        vaultRepository.recordDeletedOriginalsAudit(mode, del.count)
+                        _messages.emit("Encrypted ${encryptedUris.size} item(s) & removed ${del.count} original(s)")
+                    } else {
+                        _messages.emit("Encrypted ${encryptedUris.size} item(s) into '$targetFolder'")
+                    }
+                }
+                is DeleteOriginalsResult.RequiresUserConsent -> {
+                    if (del.alreadyDeletedCount > 0) {
+                        vaultRepository.recordDeletedOriginalsAudit(mode, del.alreadyDeletedCount)
+                    }
+                    _deleteRequests.emit(
+                        PendingDeleteRequest(
+                            intentSender = del.intentSender,
+                            count = del.pendingCount,
+                            encryptedCount = encryptedUris.size
+                        )
+                    )
+                }
+                is DeleteOriginalsResult.SandboxedReadOnly -> {
+                    _messages.emit(
+                        "Encrypted ${encryptedUris.size} item(s) into '$targetFolder'. Use Gallery (Auto-Delete) to also wipe originals."
+                    )
+                }
+            }
+        }
+    }
+
+    fun onOriginalDeleteConsentResult(granted: Boolean, deletedCount: Int, encryptedCount: Int) {
+        viewModelScope.launch {
+            if (granted) {
+                vaultRepository.recordDeletedOriginalsAudit(mode, deletedCount)
+                _messages.emit("Encrypted $encryptedCount item(s) & deleted $deletedCount original(s) from Gallery")
+            } else {
+                _messages.emit("Encrypted $encryptedCount item(s). Original copies kept in Gallery.")
+            }
         }
     }
 

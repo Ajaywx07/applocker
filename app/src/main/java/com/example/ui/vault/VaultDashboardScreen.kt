@@ -111,12 +111,16 @@ import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.JetBrainsMonoFamily
 import java.util.Locale
 
+import androidx.compose.material3.ModalBottomSheet
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultDashboardScreen(
     viewModel: VaultViewModel,
-    onHidePhotos: () -> Unit,
-    onHideVideos: () -> Unit,
+    onHidePhotosFromPicker: () -> Unit,
+    onHidePhotosFromGallery: () -> Unit,
+    onHideVideosFromPicker: () -> Unit,
+    onHideVideosFromGallery: () -> Unit,
     onLockFiles: () -> Unit,
     onExportDocument: (VaultMediaEntity) -> Unit,
     onExportBackup: () -> Unit,
@@ -143,6 +147,8 @@ fun VaultDashboardScreen(
     var editingNote by remember { mutableStateOf<HiddenNoteEntity?>(null) }
     var showNoteDialog by remember { mutableStateOf(false) }
     var showFakePinDialog by remember { mutableStateOf(false) }
+    var pendingImportKind by remember { mutableStateOf<String?>(null) } // "PHOTOS" or "VIDEOS"
+    var confirmPermanentDeleteItems by remember { mutableStateOf<List<VaultMediaEntity>?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.messages.collect { snackbarHostState.showSnackbar(it) }
@@ -227,6 +233,13 @@ fun VaultDashboardScreen(
                             }
                             IconButton(onClick = { viewModel.moveToTrash(selectedEntities) }) {
                                 Icon(Icons.Default.Delete, contentDescription = "Move to trash")
+                            }
+                            IconButton(onClick = { confirmPermanentDeleteItems = selectedEntities }) {
+                                Icon(
+                                    Icons.Default.DeleteForever,
+                                    contentDescription = "Permanently delete",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
                             }
                         }
                     }
@@ -376,7 +389,7 @@ fun VaultDashboardScreen(
                     Icon(Icons.Default.Add, contentDescription = "Lock files")
                 }
                 VaultCategory.VIDEOS -> FloatingActionButton(
-                    onClick = onHideVideos,
+                    onClick = { pendingImportKind = "VIDEOS" },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.testTag("hide_video_fab")
@@ -384,7 +397,7 @@ fun VaultDashboardScreen(
                     Icon(Icons.Default.Add, contentDescription = "Hide videos")
                 }
                 else -> FloatingActionButton(
-                    onClick = onHidePhotos,
+                    onClick = { pendingImportKind = "PHOTOS" },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.testTag("add_encrypted_media_fab")
@@ -417,8 +430,8 @@ fun VaultDashboardScreen(
                         intruderCount = intruderLogs.size,
                         diagnostics = diagnostics,
                         securityState = securityState,
-                        onHidePhotos = onHidePhotos,
-                        onHideVideos = onHideVideos,
+                        onHidePhotos = { pendingImportKind = "PHOTOS" },
+                        onHideVideos = { pendingImportKind = "VIDEOS" },
                         onLockFiles = onLockFiles,
                         onOpenCategory = { viewModel.selectCategory(it) },
                         onCreateFolder = { showCreateFolderDialog = true },
@@ -512,9 +525,9 @@ fun VaultDashboardScreen(
                             folderName = folderFilter,
                             isDecoy = isDecoy,
                             onPickAction = when (category) {
-                                VaultCategory.VIDEOS -> onHideVideos
+                                VaultCategory.VIDEOS -> { { pendingImportKind = "VIDEOS" } }
                                 VaultCategory.FILES -> onLockFiles
-                                else -> onHidePhotos
+                                else -> { { pendingImportKind = "PHOTOS" } }
                             },
                             onCreateFolder = { showCreateFolderDialog = true }
                         )
@@ -643,6 +656,117 @@ fun VaultDashboardScreen(
             onDisable = {
                 viewModel.disableDecoyPin()
                 showFakePinDialog = false
+            }
+        )
+    }
+
+    if (pendingImportKind != null) {
+        val isVideoPick = pendingImportKind == "VIDEOS"
+        ModalBottomSheet(onDismissRequest = { pendingImportKind = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (isVideoPick) "Hide Videos (Copy & Delete)" else "Hide Photos (Copy & Delete)",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Files are AES-256-GCM encrypted in CalcVault first, then the original is removed from MediaStore.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            val isVid = isVideoPick
+                            pendingImportKind = null
+                            if (isVid) onHideVideosFromGallery() else onHidePhotosFromGallery()
+                        }
+                        .testTag("pick_source_gallery_autodelete")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isVideoPick) Icons.Default.Videocam else Icons.Default.AddPhotoAlternate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("System Gallery & Folders (Auto-Delete)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Encrypts & triggers instant 1-tap deletion of Gallery / Google Photos local original",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            val isVid = isVideoPick
+                            pendingImportKind = null
+                            if (isVid) onHideVideosFromPicker() else onHidePhotosFromPicker()
+                        }
+                        .testTag("pick_source_photo_picker")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoLibrary,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Google Photos & Photo Picker", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Browse cloud Google Photos & recent albums; removes local originals where OS allows",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (!confirmPermanentDeleteItems.isNullOrEmpty()) {
+        val targets = confirmPermanentDeleteItems!!
+        AlertDialog(
+            onDismissRequest = { confirmPermanentDeleteItems = null },
+            icon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Permanently Shred ${targets.size} Item(s)?") },
+            text = { Text("This immediately overwrites and deletes the encrypted vault file(s). This cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmPermanentDeleteItems = null
+                        viewModel.deletePermanently(targets)
+                    }
+                ) { Text("Delete Forever") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentDeleteItems = null }) { Text("Cancel") }
             }
         )
     }

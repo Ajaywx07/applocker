@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "RubiVault"
+rootProject.name = "CalcVault"
 
 include(":app")

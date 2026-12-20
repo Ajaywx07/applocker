@@ -18,21 +18,25 @@ object AliasManager {
     fun switchLauncherAlias(context: Context, selected: LauncherAliasOption) {
         val pm = context.packageManager
         val pkg = context.packageName
+        // Enable selected first, then disable all others so launcher always retains a valid entry point
+        val selectedComponent = ComponentName(pkg, "$pkg${selected.classNameSuffix}")
+        runCatching {
+            pm.setComponentEnabledSetting(
+                selectedComponent,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+        }
         LauncherAliasOption.entries.forEach { alias ->
-            val componentName = ComponentName(pkg, "$pkg${alias.classNameSuffix}")
-            val newState = if (alias == selected) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            }
-            try {
-                pm.setComponentEnabledSetting(
-                    componentName,
-                    newState,
-                    PackageManager.DONT_KILL_APP
-                )
-            } catch (_: Exception) {
-                // Gracefully ignore on restricted test/emulator launchers
+            if (alias != selected) {
+                val componentName = ComponentName(pkg, "$pkg${alias.classNameSuffix}")
+                runCatching {
+                    pm.setComponentEnabledSetting(
+                        componentName,
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
             }
         }
     }

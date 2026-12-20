@@ -1,9 +1,15 @@
 <resources>
-    <string name="app_name">RubiVault</string>
+    <string name="app_name">CalcVault</string>
     <string name="alias_calculator">Calculator</string>
+    <string name="alias_scicalc">SciCalc</string>
+    <string name="alias_mathpad">MathPad</string>
     <string name="alias_weather">Weather</string>
     <string name="alias_notes">Notes</string>
-    <string name="alias_compass">Compass</string>
+    <string name="alias_gf_smile">Memories</string>
+    <string name="alias_gf_casual">Photos</string>
+    <string name="alias_gf_classic">Albums</string>
+    <string name="alias_gf_festive">Moments</string>
+    <string name="alias_gf_couple">Sweetheart</string>
     <string name="calculator_title">Calculator</string>
     <string name="converter_title">Converter</string>
     <string name="history_title">History</string>

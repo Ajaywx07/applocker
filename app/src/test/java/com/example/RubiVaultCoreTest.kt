@@ -90,4 +90,23 @@ class RubiVaultCoreTest {
         assertEquals(RouteDecision.Calculate, router.evaluateTrigger("2580.0"))
         assertEquals(RouteDecision.Calculate, router.evaluateTrigger("9999"))
     }
+
+    @Test
+    fun `launcher alias catalog provides 5 neutral and 5 girlfriend icons`() {
+        val all = com.example.core.security.LauncherAliasOption.entries
+        assertEquals(10, all.size)
+        assertEquals(5, all.count { it.group == com.example.core.security.AliasGroup.NEUTRAL })
+        assertEquals(5, all.count { it.group == com.example.core.security.AliasGroup.PERSONAL })
+        assertEquals(10, all.map { it.classNameSuffix }.toSet().size)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        all.forEach { alias ->
+            assertTrue(alias.previewResId != 0)
+            assertTrue(context.resources.getResourceName(alias.previewResId).isNotBlank())
+        }
+        com.example.core.security.AliasManager.switchLauncherAlias(
+            context,
+            com.example.core.security.LauncherAliasOption.GF_COUPLE
+        )
+    }
 }

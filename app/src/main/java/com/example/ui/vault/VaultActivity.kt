@@ -1,5 +1,6 @@
 package com.example.ui.vault
 
+import android.app.Activity
 import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -8,6 +9,7 @@ import android.hardware.SensorManager
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
@@ -27,7 +29,7 @@ import com.example.ui.theme.RubiVaultTheme
 import kotlin.math.sqrt
 
 /**
- * Protected Activity hosting the full Vault Dashboard Hub, Photos, Videos,
+ * Protected Activity hosting the full CalcVault Dashboard Hub, Photos, Videos,
  * Locked Files, MediaViewer, Settings Hub, and Master Multi-Device Console.
  *
  * Anti-Leak & Background Hygiene:
@@ -35,7 +37,7 @@ import kotlin.math.sqrt
  * - Clears decrypted Bitmaps/buffers immediately on onPause() and onStop().
  * - Finishes immediately when autoLockSeconds == 0 so returning from Home/Recents always lands
  *   on the disguised Calculator.
- * - Suppresses auto-finish strictly during transient system Pickers / SAF / CredentialManager flows.
+ * - Suppresses auto-finish strictly during transient system Pickers / SAF / DeleteConsent flows.
  */
 class VaultActivity : FragmentActivity(), SensorEventListener {
 
@@ -43,12 +45,29 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
     private var isSuppressingAutoFinish: Boolean = false
     private var lastBackgroundTimestampMs: Long = 0L
 
+    private var pendingDeleteCount: Int = 0
+    private var pendingDeleteEncryptedCount: Int = 0
+
     private var sensorManager: SensorManager? = null
     private var accelerometer: Sensor? = null
     private var hasSeenUprightPosture: Boolean = false
     private var consecutiveFaceDownReadings: Int = 0
 
-    private val hidePhotosLauncher = registerForActivityResult(
+    private val deleteOriginalsConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        isSuppressingAutoFinish = false
+        val granted = result.resultCode == Activity.RESULT_OK
+        activeViewModel?.onOriginalDeleteConsentResult(
+            granted = granted,
+            deletedCount = pendingDeleteCount,
+            encryptedCount = pendingDeleteEncryptedCount
+        )
+        pendingDeleteCount = 0
+        pendingDeleteEncryptedCount = 0
+    }
+
+    private val hidePhotosPickerLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 25)
     ) { uris ->
         isSuppressingAutoFinish = false
@@ -57,8 +76,26 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
         }
     }
 
-    private val hideVideosLauncher = registerForActivityResult(
+    private val hidePhotosGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        isSuppressingAutoFinish = false
+        if (uris.isNotEmpty()) {
+            activeViewModel?.importMedia(uris, folderOverride = "General")
+        }
+    }
+
+    private val hideVideosPickerLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 15)
+    ) { uris ->
+        isSuppressingAutoFinish = false
+        if (uris.isNotEmpty()) {
+            activeViewModel?.importMedia(uris, folderOverride = "Videos")
+        }
+    }
+
+    private val hideVideosGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         isSuppressingAutoFinish = false
         if (uris.isNotEmpty()) {
@@ -143,6 +180,17 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
             )
             activeViewModel = vaultViewModel
 
+            LaunchedEffect(vaultViewModel) {
+                vaultViewModel.deleteRequests.collect { req ->
+                    pendingDeleteCount = req.count
+                    pendingDeleteEncryptedCount = req.encryptedCount
+                    isSuppressingAutoFinish = true
+                    deleteOriginalsConsentLauncher.launch(
+                        IntentSenderRequest.Builder(req.intentSender).build()
+                    )
+                }
+            }
+
             val destination by vaultViewModel.destination.collectAsStateWithLifecycle()
             val viewerItemId by vaultViewModel.viewerItemId.collectAsStateWithLifecycle()
             val showFakeCrash by vaultViewModel.showFakeCrashOverlay.collectAsStateWithLifecycle()
@@ -154,8 +202,10 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
                 when (destination) {
                     VaultDestination.DASHBOARD -> VaultDashboardScreen(
                         viewModel = vaultViewModel,
-                        onHidePhotos = { launchHidePhotosPicker() },
-                        onHideVideos = { launchHideVideosPicker() },
+                        onHidePhotosFromPicker = { launchHidePhotosPicker() },
+                        onHidePhotosFromGallery = { launchHidePhotosGallery() },
+                        onHideVideosFromPicker = { launchHideVideosPicker() },
+                        onHideVideosFromGallery = { launchHideVideosGallery() },
                         onLockFiles = { launchLockFilesPicker() },
                         onExportDocument = { item -> launchExportDocument(item) },
                         onExportBackup = { launchBackupExport() },
@@ -220,16 +270,26 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
 
     private fun launchHidePhotosPicker() {
         isSuppressingAutoFinish = true
-        hidePhotosLauncher.launch(
+        hidePhotosPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
         )
     }
 
+    private fun launchHidePhotosGallery() {
+        isSuppressingAutoFinish = true
+        hidePhotosGalleryLauncher.launch(arrayOf("image/*"))
+    }
+
     private fun launchHideVideosPicker() {
         isSuppressingAutoFinish = true
-        hideVideosLauncher.launch(
+        hideVideosPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
         )
+    }
+
+    private fun launchHideVideosGallery() {
+        isSuppressingAutoFinish = true
+        hideVideosGalleryLauncher.launch(arrayOf("video/*"))
     }
 
     private fun launchLockFilesPicker() {
@@ -245,7 +305,7 @@ class VaultActivity : FragmentActivity(), SensorEventListener {
 
     private fun launchBackupExport() {
         isSuppressingAutoFinish = true
-        exportBackupLauncher.launch("rubivault_backup_${System.currentTimeMillis()}.rvbackup")
+        exportBackupLauncher.launch("calcvault_backup_${System.currentTimeMillis()}.rvbackup")
     }
 
     private fun launchBackupImport() {

@@ -164,7 +164,7 @@ class CryptoVaultManager(private val context: Context) {
     }
 
     /**
-     * Restores a decrypted photo or video back to the device's public gallery via MediaStore.
+     * Restores a decrypted photo or video back to the device's public gallery & Google Photos via MediaStore.
      */
     fun restoreToPublicGallery(
         plainBytes: ByteArray,
@@ -184,12 +184,12 @@ class CryptoVaultManager(private val context: Context) {
             else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
 
-        val relativeFolder = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val relativeFolder = if (isVideo) Environment.DIRECTORY_DCIM else Environment.DIRECTORY_DCIM
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "$relativeFolder/RubiVault")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$relativeFolder/CalcVault")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }

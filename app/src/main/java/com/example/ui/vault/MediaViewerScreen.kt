@@ -185,8 +185,8 @@ fun MediaViewerScreen(
     if (confirmTrash) {
         AlertDialog(
             onDismissRequest = { confirmTrash = false },
-            title = { Text("Move to Trash?") },
-            text = { Text("Move '${currentItem.title}' to Recycle Bin?") },
+            title = { Text("Remove Media?") },
+            text = { Text("Move '${currentItem.title}' to Recycle Bin or permanently shred it now.") },
             confirmButton = {
                 Button(onClick = {
                     confirmTrash = false
@@ -194,7 +194,13 @@ fun MediaViewerScreen(
                 }) { Text("Move to Trash") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmTrash = false }) { Text("Cancel") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { confirmTrash = false }) { Text("Cancel") }
+                    TextButton(onClick = {
+                        confirmTrash = false
+                        viewModel.deletePermanently(listOf(currentItem), closeViewerAfter = true)
+                    }) { Text("Shred Forever", color = Color(0xFFEF4444)) }
+                }
             }
         )
     }

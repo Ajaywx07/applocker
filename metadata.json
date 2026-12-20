@@ -1,5 +1,5 @@
 {
-  "name": "RubiVault",
+  "name": "CalcVault",
   "description": "Scientific calculator and unit converter with an encrypted photo vault, decoy mode, and opt-in multi-device master console.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
