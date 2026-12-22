@@ -1,5 +1,6 @@
 package com.example.ui.master
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -1648,7 +1649,11 @@ private fun launchOptionalGoogleSignIn(
         onComplete(null, "Unable to launch Google Sign-In without an Activity")
         return
     }
-    val clientId = context.getString(R.string.default_web_client_id)
+    val clientId = resolveDefaultWebClientId(context)
+    if (clientId.isBlank()) {
+        onComplete(null, "Google Sign-In requires google-services.json with a Web OAuth client ID")
+        return
+    }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
     val request = GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
     scope.launch {
@@ -1670,4 +1675,14 @@ private fun launchOptionalGoogleSignIn(
             onComplete(null, e.localizedMessage ?: "Sign-in unavailable")
         }
     }
+}
+
+@SuppressLint("DiscouragedApi")
+private fun resolveDefaultWebClientId(context: Context): String {
+    val resId = context.resources.getIdentifier(
+        "default_web_client_id",
+        "string",
+        context.packageName
+    )
+    return if (resId != 0) context.getString(resId).trim() else ""
 }
