@@ -1,0 +1,16 @@
+{
+  "name": "rubivault-websocket-relay-root",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Root entry wrapper so Render deploys the RubiVault WebSocket relay even if Root Directory is left blank.",
+  "main": "relay-server/server.js",
+  "scripts": {
+    "start": "node relay-server/server.js"
+  },
+  "engines": {
+    "node": "20.x"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
