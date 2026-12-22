@@ -19,9 +19,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -29,26 +29,31 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -84,6 +89,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -106,7 +112,6 @@ import com.example.R
 import com.example.core.data.local.CompanionMediaEntity
 import com.example.core.data.local.PairedDeviceEntity
 import com.example.core.data.local.VaultRepository
-import com.example.core.data.remote.RelayConnectionStatus
 import com.example.core.data.remote.RelayState
 import com.example.core.data.remote.VaultRelayClient
 import com.example.core.security.SecurityPreferences
@@ -162,7 +167,12 @@ fun MasterConsoleRoute(
     var firebaseUser by remember { mutableStateOf(runCatching { Firebase.auth.currentUser }.getOrNull()) }
 
     DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth -> firebaseUser = auth.currentUser }
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            firebaseUser = auth.currentUser
+            if (auth.currentUser != null) {
+                consoleViewModel.syncNowSilent()
+            }
+        }
         runCatching { Firebase.auth.addAuthStateListener(listener) }
         onDispose { runCatching { Firebase.auth.removeAuthStateListener(listener) } }
     }
@@ -172,6 +182,8 @@ fun MasterConsoleRoute(
     val selectedDeviceId by consoleViewModel.selectedDeviceId.collectAsStateWithLifecycle()
     val selectedDeviceMedia by consoleViewModel.selectedDeviceMedia.collectAsStateWithLifecycle()
     val activeTab by consoleViewModel.activeTab.collectAsStateWithLifecycle()
+    val isGridView by consoleViewModel.isGridView.collectAsStateWithLifecycle()
+    val lightboxItemId by consoleViewModel.lightboxItemId.collectAsStateWithLifecycle()
     val folderFilter by consoleViewModel.selectedFolderFilter.collectAsStateWithLifecycle()
     val deletionFilter by consoleViewModel.deletionFilter.collectAsStateWithLifecycle()
     val selectedGalleryIds by consoleViewModel.selectedGalleryIds.collectAsStateWithLifecycle()
@@ -189,6 +201,36 @@ fun MasterConsoleRoute(
     var moveTargetItem by remember { mutableStateOf<CompanionMediaEntity?>(null) }
     var showRemoteLockDialog by remember { mutableStateOf(false) }
     var showCloudSyncSheet by remember { mutableStateOf(false) }
+
+    // Full-screen Lightbox when user taps any locked item in a device's gallery
+    val activeLightboxId = lightboxItemId
+    if (selectedDevice != null && activeLightboxId != null) {
+        val visibleLockedItems = remember(selectedDeviceMedia, folderFilter, deletionFilter) {
+            selectedDeviceMedia
+                .filter { it.isLockedInVault }
+                .filter { folderFilter == null || it.folderName == folderFilter }
+                .filter {
+                    when (deletionFilter) {
+                        MasterDeletionFilter.ALL -> true
+                        MasterDeletionFilter.ACTIVE_ONLY -> !it.deletedLocally
+                        MasterDeletionFilter.DELETED_LOCALLY -> it.deletedLocally
+                    }
+                }
+        }
+        MasterLightboxScreen(
+            device = selectedDevice,
+            items = visibleLockedItems,
+            initialItemId = activeLightboxId,
+            thumbVersion = thumbVersion,
+            loadLightboxBitmap = { consoleViewModel.loadLightboxBitmap(it) },
+            getCachedLightboxBitmap = { consoleViewModel.getCachedLightboxBitmap(it) },
+            onClose = { consoleViewModel.closeLightbox() },
+            onUnlock = { consoleViewModel.remoteUnlockItem(selectedDevice, it) },
+            onMove = { moveTargetItem = it },
+            onDelete = { consoleViewModel.remoteDeleteItem(selectedDevice, it) }
+        )
+        return
+    }
 
     BackHandler {
         if (selectedDevice != null) consoleViewModel.selectDevice(null)
@@ -234,6 +276,17 @@ fun MasterConsoleRoute(
                     }
                 },
                 actions = {
+                    if (selectedDevice != null && activeTab == 0) {
+                        IconButton(
+                            onClick = { consoleViewModel.toggleGridView() },
+                            modifier = Modifier.testTag("master_gallery_view_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                                contentDescription = stringResource(R.string.cd_toggle_view)
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { showCloudSyncSheet = true },
                         modifier = Modifier.testTag("master_cloud_sync_button")
@@ -274,6 +327,7 @@ fun MasterConsoleRoute(
                     onToggleMasterExclusion = { consoleViewModel.setMasterExclusionRetainRemote(it) },
                     onToggleAutoSync = { consoleViewModel.setAutoSyncOnLockEnabled(it) },
                     onOpenRelayConfig = { showRelayUrlDialog = true },
+                    onRetryQueueNow = { consoleViewModel.flushRetryQueueManually() },
                     onRotateAllKeys = {
                         devices.forEach { consoleViewModel.rotateDeviceKey(it) }
                     },
@@ -284,6 +338,7 @@ fun MasterConsoleRoute(
                     device = selectedDevice,
                     media = selectedDeviceMedia,
                     activeTab = activeTab,
+                    isGridView = isGridView,
                     folderFilter = folderFilter,
                     deletionFilter = deletionFilter,
                     selectedGalleryIds = selectedGalleryIds,
@@ -293,6 +348,7 @@ fun MasterConsoleRoute(
                         consoleViewModel.loadThumbnail(item)
                         consoleViewModel.getCachedThumbnail(item)
                     },
+                    onOpenLightbox = { item -> consoleViewModel.openLightbox(item.id) },
                     onSelectTab = { consoleViewModel.selectTab(it) },
                     onSelectFolder = { consoleViewModel.selectFolderFilter(it) },
                     onSelectDeletionFilter = { consoleViewModel.setDeletionFilter(it) },
@@ -323,6 +379,7 @@ fun MasterConsoleRoute(
 
     if (showRelayUrlDialog) {
         var urlInput by remember { mutableStateOf(securityState.relayServerUrl) }
+        var roomKeyInput by remember { mutableStateOf(securityState.relayRoomKey) }
         AlertDialog(
             onDismissRequest = { showRelayUrlDialog = false },
             icon = { Icon(Icons.Default.Hub, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
@@ -330,7 +387,7 @@ fun MasterConsoleRoute(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Configure your wss:// relay server for cross-network metadata and thumbnail synchronization. Raw video streaming remains disabled.",
+                        text = "Enter your deployed relay-server wss:// URL and matching Room Secret Key on all linked phones. Raw video streaming remains disabled.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -341,17 +398,27 @@ fun MasterConsoleRoute(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("relay_url_input")
                     )
+                    OutlinedTextField(
+                        value = roomKeyInput,
+                        onValueChange = { roomKeyInput = it.take(96) },
+                        label = { Text("Vault Room Secret Key") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("relay_room_key_input")
+                    )
                     TextButton(
-                        onClick = { urlInput = SecurityPreferences.DEFAULT_RELAY_WS_URL }
+                        onClick = {
+                            urlInput = SecurityPreferences.DEFAULT_RELAY_WS_URL
+                            roomKeyInput = SecurityPreferences.DEFAULT_RELAY_ROOM_KEY
+                        }
                     ) {
-                        Text("Reset to Internal Relay Bridge")
+                        Text("Reset to Default Bridge")
                     }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        consoleViewModel.connectRelay(urlInput)
+                        consoleViewModel.connectRelay(urlInput, roomKeyInput)
                         showRelayUrlDialog = false
                     },
                     modifier = Modifier.testTag("save_relay_url_button")
@@ -480,14 +547,14 @@ fun MasterConsoleRoute(
         AlertDialog(
             onDismissRequest = { showCloudSyncSheet = false },
             icon = { Icon(Icons.Default.CloudQueue, contentDescription = null) },
-            title = { Text("Optional Cloud Account Sync") },
+            title = { Text("Cloud Multi-Device Sync") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = if (firebaseUser != null) {
-                            "Signed in as ${firebaseUser?.email ?: "Google account"}. Local isolated device vaults & WorkManager backup copies remain primary."
+                            "Signed in as ${firebaseUser?.email ?: "Google account"}. Master Console automatically syncs linked devices and thumbnails on every app open."
                         } else {
-                            "Multi-device vault registry runs locally with WorkManager auto-sync and WebSocket relay framing. Optionally link a Google account for cloud sync."
+                            "Sign in with the same Google account on linked devices (or configure a live wss:// relay endpoint) to automatically sync Master Vault data across phones."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -514,6 +581,7 @@ fun MasterConsoleRoute(
                                     isSigningIn = false
                                     if (user != null) {
                                         firebaseUser = user
+                                        consoleViewModel.syncNowSilent()
                                         showCloudSyncSheet = false
                                     } else if (err != null) {
                                         authMsg = err
@@ -554,11 +622,13 @@ private fun DeviceListDashboard(
     onToggleMasterExclusion: (Boolean) -> Unit,
     onToggleAutoSync: (Boolean) -> Unit,
     onOpenRelayConfig: () -> Unit,
+    onRetryQueueNow: () -> Unit,
     onRotateAllKeys: () -> Unit,
     onLockConsole: () -> Unit
 ) {
     val totalLocked = allMedia.count { it.isLockedInVault }
     val deletedLocallyCount = allMedia.count { it.deletedLocally }
+    val totalRetryQueue = allMedia.count { it.syncState == "RETRY_QUEUED" || it.syncState == "DELETE_RETRY_QUEUED" }
     val formatter = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 
     LazyColumn(
@@ -572,24 +642,85 @@ private fun DeviceListDashboard(
             Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().testTag("global_fleet_overview_card")
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Global Fleet Overview", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        StatBadge("Paired Devices", "${devices.size}")
-                        StatBadge("Master Copies", "$totalLocked")
-                        StatBadge("Deleted Locally", "$deletedLocallyCount", highlightWarning = deletedLocallyCount > 0)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Default.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("Global Fleet Overview", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Text(
+                                text = relayState.status.label,
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatBadge("Devices", "${devices.size}", modifier = Modifier.weight(1f))
+                        StatBadge("Master", "$totalLocked", modifier = Modifier.weight(1f))
+                        StatBadge(
+                            "Retry Queue",
+                            "$totalRetryQueue",
+                            highlightWarning = totalRetryQueue > 0,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatBadge(
+                            "Del. Locally",
+                            "$deletedLocallyCount",
+                            highlightWarning = deletedLocallyCount > 0,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (totalRetryQueue > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(Icons.Default.ScheduleSend, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = "$totalRetryQueue item(s) in offline retry queue · auto-flushes on reconnect",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                TextButton(onClick = onRetryQueueNow, modifier = Modifier.testTag("fleet_retry_now_button")) {
+                                    Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer)
+                                }
+                            }
+                        }
+                    }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onPairDevice,
@@ -626,7 +757,7 @@ private fun DeviceListDashboard(
             }
         }
 
-        // Master Exclusion Flag, WorkManager Auto-Sync & WebSocket Relay Policy Card
+        // Master Exclusion Flag, Immediate Auto-Sync & WebSocket Auto-Reconnect Card
         item {
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -637,27 +768,9 @@ private fun DeviceListDashboard(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Default.Hub, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
-                            Text("Master Retention & Relay Policy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer
-                        ) {
-                            Text(
-                                text = relayState.status.label,
-                                fontFamily = JetBrainsMonoFamily,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Hub, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                        Text("Master Retention & Real-Time Relay", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
 
                     Row(
@@ -668,7 +781,7 @@ private fun DeviceListDashboard(
                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                             Text("Master Exclusion Flag (No Cascade Delete)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                "Local deletions never delete the Master Vault copy; items remain viewable with a 'Deleted Locally' badge.",
+                                "Local deletions mark 'Deleted Locally' while keeping encrypted Master copies permanently available.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -688,9 +801,9 @@ private fun DeviceListDashboard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                            Text("Background Auto-Sync (WorkManager)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("Immediate Lock Auto-Sync", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                "Automatically encrypt & push locked photos and compact previews to Master Vault.",
+                                "Copies & encrypts photos to Master Vault the instant they are locked, with WorkManager retry queue.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -710,7 +823,7 @@ private fun DeviceListDashboard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text("WebSocket Relay Server", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("WebSocket Auto-Reconnect Relay", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
                                 text = securityState.relayServerUrl,
                                 fontFamily = JetBrainsMonoFamily,
@@ -719,18 +832,13 @@ private fun DeviceListDashboard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(top = 4.dp)
-                            ) {
-                                Icon(Icons.Default.VideocamOff, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.tertiary)
-                                Text(
-                                    text = "Metadata & Thumbnails Only · Raw video stream disabled",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.tertiary
-                                )
-                            }
+                            Text(
+                                text = relayState.lastCommandSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = onOpenRelayConfig,
@@ -745,7 +853,7 @@ private fun DeviceListDashboard(
 
         item {
             Text(
-                text = "Paired Devices (${devices.size})",
+                text = "Paired Fleet Devices (${devices.size})",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp)
@@ -756,6 +864,10 @@ private fun DeviceListDashboard(
             val deviceMedia = allMedia.filter { it.deviceId == device.deviceId }
             val deviceLockedCount = deviceMedia.count { it.isLockedInVault }
             val deviceDeletedLocally = deviceMedia.count { it.deletedLocally }
+            val deviceRetryCount = maxOf(
+                device.pendingRetryCount,
+                deviceMedia.count { it.syncState == "RETRY_QUEUED" || it.syncState == "DELETE_RETRY_QUEUED" }
+            )
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -788,7 +900,7 @@ private fun DeviceListDashboard(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
-                        Column {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -799,10 +911,24 @@ private fun DeviceListDashboard(
                                         .size(8.dp)
                                         .clip(CircleShape)
                                         .background(
-                                            if (device.isOnline) MaterialTheme.colorScheme.tertiary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                            when {
+                                                !device.isOnline -> MaterialTheme.colorScheme.error
+                                                deviceRetryCount > 0 -> Color(0xFFF59E0B)
+                                                else -> MaterialTheme.colorScheme.tertiary
+                                            }
                                         )
                                 )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (device.isOnline) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer
+                                ) {
+                                    Text(
+                                        text = if (device.isOnline) device.connectionStatus else "OFFLINE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (device.isOnline) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
                             }
                             Text(
                                 text = device.modelName,
@@ -812,12 +938,22 @@ private fun DeviceListDashboard(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "$deviceLockedCount backed up" +
-                                    (if (deviceDeletedLocally > 0) " · $deviceDeletedLocally Deleted Locally" else "") +
-                                    " · Key v${device.keyVersion} · ${formatter.format(Date(device.lastSyncMs))}",
+                                text = "$deviceLockedCount items · Synced ${formatter.format(Date(device.lastSyncMs))}" +
+                                    if (deviceDeletedLocally > 0) " · $deviceDeletedLocally deleted locally" else "",
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (deviceDeletedLocally > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = if (deviceRetryCount > 0) {
+                                    "Offline Retry Queue: $deviceRetryCount pending"
+                                } else {
+                                    "Retry Queue: 0 pending · Key v${device.keyVersion}"
+                                },
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (deviceRetryCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("device_retry_queue_${device.deviceId}")
                             )
                         }
                     }
@@ -833,13 +969,19 @@ private fun DeviceListDashboard(
 }
 
 @Composable
-private fun StatBadge(label: String, value: String, highlightWarning: Boolean = false) {
+private fun StatBadge(
+    label: String,
+    value: String,
+    highlightWarning: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (highlightWarning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+        color = if (highlightWarning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
@@ -852,7 +994,9 @@ private fun StatBadge(label: String, value: String, highlightWarning: Boolean = 
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (highlightWarning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                color = if (highlightWarning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -864,12 +1008,14 @@ private fun SelectedDeviceConsole(
     device: PairedDeviceEntity,
     media: List<CompanionMediaEntity>,
     activeTab: Int,
+    isGridView: Boolean,
     folderFilter: String?,
     deletionFilter: MasterDeletionFilter,
     selectedGalleryIds: Set<Long>,
     relayState: RelayState,
     thumbVersion: Int,
     resolveThumbBitmap: (CompanionMediaEntity) -> Bitmap?,
+    onOpenLightbox: (CompanionMediaEntity) -> Unit,
     onSelectTab: (Int) -> Unit,
     onSelectFolder: (String?) -> Unit,
     onSelectDeletionFilter: (MasterDeletionFilter) -> Unit,
@@ -927,7 +1073,7 @@ private fun SelectedDeviceConsole(
                     ) {
                         Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
                         Column {
-                            Text("Isolated Master Vault", style = MaterialTheme.typography.titleSmall)
+                            Text("Isolated Master Gallery · Tap to Zoom", style = MaterialTheme.typography.titleSmall)
                             Text(
                                 text = "Key v${device.keyVersion} · ${lockedItems.size} master copies · $deletedLocallyCount deleted locally",
                                 fontFamily = JetBrainsMonoFamily,
@@ -946,7 +1092,7 @@ private fun SelectedDeviceConsole(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Relay: Metadata & Thumbnails Only", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text("Relay: ${relayState.status.label}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                         Text(
                             text = relayState.lastCommandSummary,
                             style = MaterialTheme.typography.bodySmall,
@@ -955,13 +1101,13 @@ private fun SelectedDeviceConsole(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Button(
+                    OutlinedButton(
                         onClick = onRelayFetchMetadata,
                         modifier = Modifier.testTag("relay_fetch_metadata_button")
                     ) {
                         Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Fetch Relay")
+                        Text("Sync Now")
                     }
                 }
                 Row(
@@ -979,7 +1125,7 @@ private fun SelectedDeviceConsole(
             Tab(
                 selected = activeTab == 0,
                 onClick = { onSelectTab(0) },
-                text = { Text("Master Vault (${lockedItems.size})") },
+                text = { Text("Master Gallery (${lockedItems.size})") },
                 modifier = Modifier.testTag("tab_device_vault")
             )
             Tab(
@@ -991,7 +1137,6 @@ private fun SelectedDeviceConsole(
         }
 
         if (activeTab == 0) {
-            // Folder filter chips
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1013,7 +1158,6 @@ private fun SelectedDeviceConsole(
                 }
             }
 
-            // Local Deletion Status filter chips
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1060,22 +1204,45 @@ private fun SelectedDeviceConsole(
                         text = if (deletionFilter == MasterDeletionFilter.DELETED_LOCALLY) {
                             "No source-deleted items in this folder. Items deleted on the phone with Master Exclusion active will appear here with a 'Deleted Locally' badge."
                         } else {
-                            "No encrypted master copies in this filter yet. Lock a photo in Normal Mode or use Target Gallery to encrypt items into ${device.deviceName}."
+                            "No encrypted master copies in this filter yet. Lock a photo on any linked device to see it appear immediately."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            } else if (isGridView) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 112.dp),
+                    contentPadding = PaddingValues(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxSize().testTag("master_device_lazy_grid")
+                ) {
+                    items(visibleVaultItems, key = { it.id }, contentType = { "master_grid_thumb" }) { item ->
+                        val bitmap = remember(item.id, item.thumbnailPreviewPath, thumbVersion) {
+                            resolveThumbBitmap(item)
+                        }
+                        CompanionVaultGridTile(
+                            item = item,
+                            thumbnailBitmap = bitmap,
+                            onClick = { onOpenLightbox(item) }
+                        )
+                    }
+                }
             } else {
                 LazyColumn(
                     contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxSize().testTag("master_device_lazy_list")
                 ) {
-                    items(visibleVaultItems, key = { it.id }) { item ->
-                        val bitmap = remember(item.id, thumbVersion) { resolveThumbBitmap(item) }
+                    items(visibleVaultItems, key = { it.id }, contentType = { "master_list_item" }) { item ->
+                        val bitmap = remember(item.id, item.thumbnailPreviewPath, thumbVersion) {
+                            resolveThumbBitmap(item)
+                        }
                         CompanionVaultItemCard(
                             item = item,
                             thumbnailBitmap = bitmap,
+                            onOpenLightbox = { onOpenLightbox(item) },
                             onUnlock = { onUnlockItem(item) },
                             onMove = { onMoveItem(item) },
                             onDelete = { onDeleteItem(item) }
@@ -1199,9 +1366,108 @@ private fun SelectedDeviceConsole(
 }
 
 @Composable
+private fun CompanionVaultGridTile(
+    item: CompanionMediaEntity,
+    thumbnailBitmap: Bitmap?,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .then(
+                if (item.deletedLocally) {
+                    Modifier.border(2.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(14.dp))
+                } else Modifier
+            )
+            .clickable(onClick = onClick)
+            .testTag("master_vault_grid_item_${item.id}")
+    ) {
+        if (thumbnailBitmap != null) {
+            Image(
+                bitmap = thumbnailBitmap.asImageBitmap(),
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Image(
+                painter = painterResource(
+                    id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
+                    else R.drawable.img_decoy_alpine_1797768370009
+                ),
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        if (item.deletedLocally) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f),
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+            ) {
+                Text(
+                    text = "Del. Locally",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
+        } else if (item.syncState == "RETRY_QUEUED" || item.syncState == "DELETE_RETRY_QUEUED") {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.94f),
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+            ) {
+                Text(
+                    text = "Queued",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        if (item.isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), CircleShape)
+                    .padding(4.dp)
+            ) {
+                Icon(Icons.Default.VideocamOff, contentDescription = "Video thumbnail only", tint = Color.White, modifier = Modifier.size(14.dp))
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.56f))
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun CompanionVaultItemCard(
     item: CompanionMediaEntity,
     thumbnailBitmap: Bitmap?,
+    onOpenLightbox: () -> Unit,
     onUnlock: () -> Unit,
     onMove: () -> Unit,
     onDelete: () -> Unit
@@ -1214,10 +1480,9 @@ private fun CompanionVaultItemCard(
             .then(
                 if (item.deletedLocally) {
                     Modifier.border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
-                } else {
-                    Modifier
-                }
+                } else Modifier
             )
+            .clickable(onClick = onOpenLightbox)
             .testTag("master_vault_item_${item.id}")
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1262,6 +1527,18 @@ private fun CompanionVaultItemCard(
                                     text = "Deleted Locally",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        } else if (item.syncState == "RETRY_QUEUED" || item.syncState == "DELETE_RETRY_QUEUED") {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.errorContainer
+                            ) {
+                                Text(
+                                    text = "Retry Queued (${item.retryCount})",
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
@@ -1371,12 +1648,7 @@ private fun launchOptionalGoogleSignIn(
         onComplete(null, "Unable to launch Google Sign-In without an Activity")
         return
     }
-    val clientId = try {
-        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
-        if (resId != 0) context.getString(resId) else "1008623511177-d9ccgafh924n79a0gthnjma0b06se3jk.apps.googleusercontent.com"
-    } catch (_: Exception) {
-        "1008623511177-d9ccgafh924n79a0gthnjma0b06se3jk.apps.googleusercontent.com"
-    }
+    val clientId = context.getString(R.string.default_web_client_id)
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
     val request = GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
     scope.launch {

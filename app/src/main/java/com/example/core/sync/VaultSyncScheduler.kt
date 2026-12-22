@@ -12,13 +12,14 @@ import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
 
 /**
- * Schedules reliable WorkManager background jobs when photos/videos are locked locally
- * or when local deletions occur and need to be tracked in the Master repository without
- * cascading deletes.
+ * Schedules reliable WorkManager background jobs when photos/videos are locked locally,
+ * when offline items wait in the retry queue, or when local deletions must be tracked in
+ * the Master repository without cascading deletes.
  */
 object VaultSyncScheduler {
     const val TAG_AUTO_SYNC = "calcvault_auto_sync"
     const val TAG_DELETION_SYNC = "calcvault_deletion_sync"
+    const val TAG_RETRY_FLUSH = "calcvault_retry_flush"
 
     fun buildMediaSyncRequest(mediaId: Long, remoteSyncId: String): OneTimeWorkRequest {
         val data = Data.Builder()
@@ -58,6 +59,23 @@ object VaultSyncScheduler {
             .build()
     }
 
+    fun buildRetryFlushRequest(): OneTimeWorkRequest {
+        val data = Data.Builder()
+            .putString(VaultAutoSyncWorker.KEY_ACTION, VaultAutoSyncWorker.ACTION_FLUSH_RETRY_QUEUE)
+            .build()
+
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        return OneTimeWorkRequestBuilder<VaultAutoSyncWorker>()
+            .setInputData(data)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .addTag(TAG_RETRY_FLUSH)
+            .build()
+    }
+
     fun enqueueMediaSync(context: Context, mediaId: Long, remoteSyncId: String) {
         val request = buildMediaSyncRequest(mediaId, remoteSyncId)
         runCatching {
@@ -75,6 +93,17 @@ object VaultSyncScheduler {
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 "delete_track_$remoteSyncId",
                 ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
+    }
+
+    fun enqueueRetryFlushWhenConnected(context: Context) {
+        val request = buildRetryFlushRequest()
+        runCatching {
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                "flush_offline_retry_queue",
+                ExistingWorkPolicy.KEEP,
                 request
             )
         }

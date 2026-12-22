@@ -98,6 +98,10 @@
           "type": "string",
           "description": "Isolated namespace path (vault_remote/<deviceId>)."
         },
+        "folderName": {
+          "type": "string",
+          "description": "Logical vault album/folder name."
+        },
         "sourceType": {
           "type": "string",
           "enum": ["LOCAL_LOCK", "REMOTE_SCOPED_LOCK"],
@@ -184,9 +188,68 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RubiVaultSyncRecord": {
+      "title": "RubiVaultSyncRecord",
+      "description": "Top-level RubiVault sync anchor and metadata status record keyed by userId and Cloudfire field.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Paired device identifier."
+        },
+        "Cloudfire": {
+          "type": "string",
+          "description": "Cloud sync payload/status descriptor stored in the RubiVault collection."
+        },
+        "remoteSyncId": {
+          "type": "string",
+          "description": "Optional remote sync identifier linking to vaulted media metadata."
+        },
+        "mediaTitle": {
+          "type": "string",
+          "description": "Optional sanitized media filename."
+        },
+        "folderName": {
+          "type": "string",
+          "description": "Optional vault album name."
+        },
+        "syncStatus": {
+          "type": "string",
+          "description": "Current sync state (SYNCED, DELETED_LOCALLY, RETRY_QUEUED)."
+        },
+        "vaultCount": {
+          "type": "integer",
+          "description": "Total encrypted items on device."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "Cloudfire",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/RubiVault/{docId}": {
+      "schema": { "$ref": "#/entities/RubiVaultSyncRecord" },
+      "description": "RubiVault top-level sync collection holding Cloudfire string status & metadata."
+    },
     "/users/{userId}/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceRecord" },
       "description": "Per-user paired device registry with explicit consent flags and namespace isolation."

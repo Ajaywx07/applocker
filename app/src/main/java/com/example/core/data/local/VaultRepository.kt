@@ -21,8 +21,11 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.UUID
 
 data class StorageDiagnostics(
@@ -215,6 +218,9 @@ class VaultRepository(
                 )
             )
             if (autoSyncEnabled) {
+                // Immediately copy & encrypt into Master Vault + stage thumbnail + attempt remote push
+                performAutoSyncForMedia(id)
+                // Also register WorkManager background assurance job
                 VaultSyncScheduler.enqueueMediaSync(context, id, remoteSyncId)
             }
             entity.copy(id = id)
@@ -716,7 +722,9 @@ class VaultRepository(
             dao.deleteCompanionMedia(itemId, deviceId)
         }
 
-    // --- WorkManager Auto-Sync, Persistent Master Backup & Relay Helpers ---
+    // --- WorkManager Auto-Sync, Persistent Master Backup, Retry Queue & Relay Helpers ---
+    private fun currentFirebaseUserOrNull() = runCatching { Firebase.auth.currentUser }.getOrNull()
+
     private fun currentDeviceId(): String =
         securityPreferences.state.value.deviceId.ifBlank { "dev_local_primary" }
 
@@ -732,12 +740,20 @@ class VaultRepository(
             ensureInitialPairedDevices()
             val deviceId = currentDeviceId()
             val keyVersion = securityPreferences.state.value.keyVersion
-            val backupFile = cryptoVaultManager.createEncryptedBackupCopy(
-                sourceFilePath = media.encryptedFilePath,
-                sourceNamespace = media.namespace,
-                backupNamespace = masterBackupNamespace(deviceId),
-                keyVersion = keyVersion
-            )
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val existing = companionDao.findCompanionBySyncId(deviceId, media.remoteSyncId)
+
+            val backupPath = if (existing?.encryptedBackupPath?.isNotBlank() == true && File(existing.encryptedBackupPath).exists()) {
+                existing.encryptedBackupPath
+            } else {
+                cryptoVaultManager.createEncryptedBackupCopy(
+                    sourceFilePath = media.encryptedFilePath,
+                    sourceNamespace = media.namespace,
+                    backupNamespace = masterBackupNamespace(deviceId),
+                    keyVersion = keyVersion
+                ).absolutePath
+            }
+
             val thumbBytes = cryptoVaultManager.createBoundedThumbnailJpeg(
                 filePath = media.encryptedFilePath,
                 expectedNamespace = media.namespace,
@@ -745,7 +761,9 @@ class VaultRepository(
                 maxDimensionPx = 256,
                 maxBytes = 65_536
             )
-            val thumbFilePath = if (thumbBytes != null) {
+            val thumbFilePath = if (existing?.thumbnailPreviewPath?.isNotBlank() == true && File(existing.thumbnailPreviewPath).exists()) {
+                existing.thumbnailPreviewPath
+            } else if (thumbBytes != null) {
                 cryptoVaultManager.encryptAndStore(
                     namespace = masterThumbNamespace(deviceId),
                     plainBytes = thumbBytes.copyOf(),
@@ -755,9 +773,62 @@ class VaultRepository(
                 ""
             }
 
+            val networkOnline = vaultRelayClient?.isNetworkOnline() ?: true
+            var firestoreOk = true
+            var syncError = ""
+            if (currentFirebaseUserOrNull() != null) {
+                if (!networkOnline) {
+                    firestoreOk = false
+                    syncError = "Offline — queued for retry"
+                } else {
+                    val thumbB64 = thumbBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty()
+                    val fsRepo = FirestoreMasterVaultRepository(context)
+                    val remoteRes = runCatching {
+                        fsRepo.lockRemoteItemIntoDeviceNamespace(
+                            deviceId = deviceId,
+                            title = media.title,
+                            mimeType = media.mimeType,
+                            sizeBytes = media.sizeBytes,
+                            keyVersion = keyVersion.toLong(),
+                            sourceType = "LOCAL_LOCK",
+                            removedFromPublicGallery = true,
+                            remoteSyncId = media.remoteSyncId,
+                            isVideo = media.isVideo,
+                            thumbnailBase64Preview = thumbB64
+                        )
+                    }.getOrElse { Result.failure(it) }
+                    runCatching {
+                        fsRepo.pushRubiVaultMediaEntry(
+                            deviceId = deviceId,
+                            remoteSyncId = media.remoteSyncId,
+                            mediaTitle = media.title,
+                            folderName = media.album,
+                            cloudfirePayload = "LOCKED | ${media.album} | ${media.title} | ${media.sizeBytes}B",
+                            syncStatus = "SYNCED"
+                        )
+                    }
+                    if (remoteRes.isFailure) {
+                        firestoreOk = false
+                        syncError = remoteRes.exceptionOrNull()?.localizedMessage ?: "Cloud push pending retry"
+                    }
+                }
+            }
+
+            val customWsConfigured = securityPreferences.state.value.relayServerUrl != SecurityPreferences.DEFAULT_RELAY_WS_URL
+            val wsDelivered = vaultRelayClient?.publishMetadataFrame(
+                commandType = RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA,
+                deviceId = deviceId,
+                remoteSyncId = media.remoteSyncId,
+                title = media.title,
+                isVideo = media.isVideo,
+                thumbnailBytes = thumbBytes,
+                deletedLocally = false
+            )?.getOrDefault(false) ?: false
+
+            val needsRetryQueue = !networkOnline || !firestoreOk || (customWsConfigured && !wsDelivered)
+            val nextSyncState = if (needsRetryQueue) "RETRY_QUEUED" else "SYNCED"
             val now = System.currentTimeMillis()
-            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
-            val existing = companionDao.findCompanionBySyncId(deviceId, media.remoteSyncId)
+
             if (existing != null) {
                 companionDao.refreshSyncedCompanionMedia(
                     id = existing.id,
@@ -766,8 +837,11 @@ class VaultRepository(
                     mimeType = media.mimeType,
                     isVideo = media.isVideo,
                     sizeBytes = media.sizeBytes,
-                    encryptedBackupPath = backupFile.absolutePath,
+                    encryptedBackupPath = backupPath,
                     thumbnailPreviewPath = thumbFilePath,
+                    syncState = nextSyncState,
+                    retryCount = if (needsRetryQueue) existing.retryCount + 1 else 0,
+                    lastSyncError = syncError,
                     updatedAtMs = now
                 )
             } else {
@@ -786,50 +860,30 @@ class VaultRepository(
                         remoteSyncId = media.remoteSyncId,
                         deletedLocally = false,
                         deletedLocallyAtMs = null,
-                        syncState = "SYNCED",
-                        encryptedBackupPath = backupFile.absolutePath,
-                        thumbnailPreviewPath = thumbFilePath
+                        syncState = nextSyncState,
+                        encryptedBackupPath = backupPath,
+                        thumbnailPreviewPath = thumbFilePath,
+                        retryCount = if (needsRetryQueue) 1 else 0,
+                        lastSyncError = syncError
                     )
                 )
             }
 
-            primaryDao.updateSyncStatus(media.id, "SYNCED", now)
+            primaryDao.updateSyncStatus(media.id, nextSyncState, if (!needsRetryQueue) now else media.lastSyncedAtMs)
             primaryDao.insertAuditLog(
                 AuditLogEntity(
                     eventType = "AUTO_SYNC",
-                    summary = "Backed up encrypted '${media.title}' to Master Vault & staged thumbnail"
+                    summary = if (needsRetryQueue) {
+                        "Copied '${media.title}' to Master Vault; queued remote sync for retry"
+                    } else {
+                        "Auto-synced encrypted '${media.title}' to Master Vault immediately"
+                    }
                 )
             )
-
-            // Push metadata + bounded thumbnail preview through WebSocket Relay
-            vaultRelayClient?.publishMetadataFrame(
-                commandType = RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA,
-                deviceId = deviceId,
-                remoteSyncId = media.remoteSyncId,
-                title = media.title,
-                isVideo = media.isVideo,
-                thumbnailBytes = thumbBytes,
-                deletedLocally = false
-            )
-
-            // Opportunistic Firestore push when signed in
-            runCatching {
-                if (Firebase.auth.currentUser != null) {
-                    val thumbB64 = thumbBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty()
-                    FirestoreMasterVaultRepository(context).lockRemoteItemIntoDeviceNamespace(
-                        deviceId = deviceId,
-                        title = media.title,
-                        mimeType = media.mimeType,
-                        sizeBytes = media.sizeBytes,
-                        keyVersion = keyVersion.toLong(),
-                        sourceType = "LOCAL_LOCK",
-                        removedFromPublicGallery = true,
-                        remoteSyncId = media.remoteSyncId,
-                        isVideo = media.isVideo,
-                        thumbnailBase64Preview = thumbB64
-                    )
-                }
+            if (needsRetryQueue) {
+                VaultSyncScheduler.enqueueRetryFlushWhenConnected(context)
             }
+            refreshDeviceTelemetry(deviceId)
             Unit
         }
     }
@@ -840,7 +894,6 @@ class VaultRepository(
         eventTimeMs: Long = System.currentTimeMillis()
     ) {
         if (!deleted) return
-        // Apply immediately in local central repository and enqueue WorkManager job for remote/relay sync
         applyLocalDeletionTracking(remoteSyncId, eventTimeMs)
         VaultSyncScheduler.enqueueLocalDeletionTracking(context, remoteSyncId, eventTimeMs)
     }
@@ -858,7 +911,7 @@ class VaultRepository(
             if (retainRemote) {
                 // Persistent Storage (No Cascade Deletion): preserve encrypted backup & mark Deleted Locally
                 companionDao.markCompanionDeletedLocally(deviceId, remoteSyncId, deletedAtMs)
-                vaultRelayClient?.publishMetadataFrame(
+                val wsSent = vaultRelayClient?.publishMetadataFrame(
                     commandType = RelayCommandType.MARK_DELETED_LOCALLY,
                     deviceId = deviceId,
                     remoteSyncId = remoteSyncId,
@@ -866,16 +919,43 @@ class VaultRepository(
                     isVideo = existing.isVideo,
                     thumbnailBytes = null,
                     deletedLocally = true
-                )
-                runCatching {
-                    if (Firebase.auth.currentUser != null) {
-                        FirestoreMasterVaultRepository(context).markItemDeletedLocally(
+                )?.getOrDefault(false) ?: false
+
+                var cloudFail = false
+                if (currentFirebaseUserOrNull() != null) {
+                    val fsRepo = FirestoreMasterVaultRepository(context)
+                    val res = runCatching {
+                        fsRepo.markItemDeletedLocally(
                             deviceId = deviceId,
                             remoteSyncId = remoteSyncId,
                             deletedAtMs = deletedAtMs
                         )
+                    }.getOrElse { Result.failure(it) }
+                    runCatching {
+                        fsRepo.pushRubiVaultMediaEntry(
+                            deviceId = deviceId,
+                            remoteSyncId = remoteSyncId,
+                            mediaTitle = existing.title,
+                            folderName = existing.folderName,
+                            cloudfirePayload = "DELETED_LOCALLY | ${existing.folderName} | ${existing.title} | $deletedAtMs",
+                            syncStatus = "DELETED_LOCALLY"
+                        )
                     }
+                    if (res.isFailure) cloudFail = true
                 }
+                val networkOnline = vaultRelayClient?.isNetworkOnline() ?: true
+                val customWsConfigured = securityPreferences.state.value.relayServerUrl != SecurityPreferences.DEFAULT_RELAY_WS_URL
+                if (!networkOnline || cloudFail || (customWsConfigured && !wsSent)) {
+                    companionDao.updateCompanionRetryState(
+                        id = existing.id,
+                        syncState = "DELETE_RETRY_QUEUED",
+                        retryCount = existing.retryCount + 1,
+                        lastError = "Offline — Deleted Locally status queued for retry",
+                        now = System.currentTimeMillis()
+                    )
+                    VaultSyncScheduler.enqueueRetryFlushWhenConnected(context)
+                }
+                refreshDeviceTelemetry(deviceId)
             } else {
                 // Cascade delete explicitly opted-in by Master settings
                 if (existing.encryptedBackupPath.isNotBlank()) {
@@ -885,9 +965,419 @@ class VaultRepository(
                     cryptoVaultManager.secureDelete(existing.thumbnailPreviewPath)
                 }
                 companionDao.deleteCompanionMedia(existing.id, deviceId)
+                refreshDeviceTelemetry(deviceId)
             }
             Unit
         }
+    }
+
+    suspend fun flushOfflineRetryQueue(): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val queued = companionDao.getPendingRetryCompanionItems()
+            if (queued.isEmpty()) {
+                refreshDeviceTelemetry(currentDeviceId())
+                return@runCatching 0
+            }
+            val networkOnline = vaultRelayClient?.isNetworkOnline() ?: true
+            if (!networkOnline) {
+                refreshDeviceTelemetry(currentDeviceId())
+                return@runCatching 0
+            }
+
+            var flushed = 0
+            val now = System.currentTimeMillis()
+            val customWs = securityPreferences.state.value.relayServerUrl != SecurityPreferences.DEFAULT_RELAY_WS_URL
+
+            queued.forEach { item ->
+                val thumbBytes = if (item.thumbnailPreviewPath.isNotBlank()) {
+                    runCatching {
+                        cryptoVaultManager.decryptBytes(item.thumbnailPreviewPath, masterThumbNamespace(item.deviceId))
+                    }.getOrNull()
+                } else null
+
+                val isDeleteOp = item.syncState == "DELETE_RETRY_QUEUED" || item.deletedLocally
+                val cmdType = if (isDeleteOp) RelayCommandType.MARK_DELETED_LOCALLY else RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA
+                val wsSent = vaultRelayClient?.publishMetadataFrame(
+                    commandType = cmdType,
+                    deviceId = item.deviceId,
+                    remoteSyncId = item.remoteSyncId.ifBlank { "comp_${item.id}" },
+                    title = item.title,
+                    isVideo = item.isVideo,
+                    thumbnailBytes = if (isDeleteOp) null else thumbBytes,
+                    deletedLocally = isDeleteOp
+                )?.getOrDefault(false) ?: false
+
+                var cloudOk = true
+                var errMsg = ""
+                if (currentFirebaseUserOrNull() != null) {
+                    val fsRepo = FirestoreMasterVaultRepository(context)
+                    val resolvedSyncId = item.remoteSyncId.ifBlank { "comp_${item.id}" }
+                    val cloudRes = if (isDeleteOp) {
+                        runCatching {
+                            fsRepo.markItemDeletedLocally(
+                                deviceId = item.deviceId,
+                                remoteSyncId = resolvedSyncId,
+                                deletedAtMs = item.deletedLocallyAtMs ?: now
+                            )
+                        }.getOrElse { Result.failure(it) }
+                    } else {
+                        val thumbB64 = thumbBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty()
+                        runCatching {
+                            fsRepo.lockRemoteItemIntoDeviceNamespace(
+                                deviceId = item.deviceId,
+                                title = item.title,
+                                mimeType = item.mimeType,
+                                sizeBytes = item.sizeBytes,
+                                keyVersion = 1L,
+                                sourceType = "LOCAL_LOCK",
+                                removedFromPublicGallery = true,
+                                remoteSyncId = resolvedSyncId,
+                                isVideo = item.isVideo,
+                                thumbnailBase64Preview = thumbB64
+                            )
+                        }.getOrElse { Result.failure(it) }
+                    }
+                    runCatching {
+                        fsRepo.pushRubiVaultMediaEntry(
+                            deviceId = item.deviceId,
+                            remoteSyncId = resolvedSyncId,
+                            mediaTitle = item.title,
+                            folderName = item.folderName,
+                            cloudfirePayload = if (isDeleteOp) "DELETED_LOCALLY | ${item.title}" else "LOCKED | ${item.title}",
+                            syncStatus = if (isDeleteOp) "DELETED_LOCALLY" else "SYNCED"
+                        )
+                    }
+                    if (cloudRes.isFailure) {
+                        cloudOk = false
+                        errMsg = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud retry pending"
+                    }
+                }
+
+                if (cloudOk && (!customWs || wsSent)) {
+                    val resolvedState = if (item.deletedLocally) "DELETED_LOCALLY" else "SYNCED"
+                    companionDao.updateCompanionRetryState(item.id, resolvedState, 0, "", now)
+                    flushed++
+                } else {
+                    companionDao.updateCompanionRetryState(
+                        item.id,
+                        item.syncState,
+                        item.retryCount + 1,
+                        errMsg.ifBlank { "Waiting for WebSocket relay" },
+                        now
+                    )
+                }
+            }
+            refreshDeviceTelemetry(currentDeviceId())
+            flushed
+        }
+    }
+
+    suspend fun syncAllLinkedDevicesNow(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInitialPairedDevices()
+            val localDeviceId = currentDeviceId()
+            flushOfflineRetryQueue()
+
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val signedInUser = currentFirebaseUserOrNull()
+            if (signedInUser != null && (vaultRelayClient?.isNetworkOnline() != false)) {
+                val fsRepo = FirestoreMasterVaultRepository(context)
+                val uid = signedInUser.uid
+                val localState = securityPreferences.state.value
+                runCatching {
+                    fsRepo.registerDevice(
+                        deviceId = localDeviceId,
+                        displayName = localState.deviceDisplayName.ifBlank { "This Device" },
+                        platformInfo = "Android ${Build.VERSION.RELEASE}",
+                        consentGranted = true,
+                        removePublicCopyDefault = true,
+                        keyVersion = localState.keyVersion.toLong()
+                    )
+                }
+                val localVaultCount = companionDao.getCompanionMediaForDeviceSnapshot(localDeviceId).size.toLong()
+                runCatching {
+                    fsRepo.syncRubiVaultAnchor(
+                        deviceId = localDeviceId,
+                        cloudfireValue = "ACTIVE | ${localState.deviceDisplayName.ifBlank { "RubiVault" }} | v${localState.keyVersion}",
+                        vaultCount = localVaultCount,
+                        syncStatus = "SYNCED"
+                    )
+                }
+                val rubiEntries = runCatching { fsRepo.observeRubiVaultEntries(uid).first() }.getOrDefault(emptyList())
+                rubiEntries.forEach { entry ->
+                    if (entry.remoteSyncId.isNotBlank() && entry.deviceId.isNotBlank()) {
+                        val existing = companionDao.findCompanionBySyncId(entry.deviceId, entry.remoteSyncId)
+                        if (existing != null && entry.syncStatus == "DELETED_LOCALLY" && !existing.deletedLocally) {
+                            companionDao.markCompanionDeletedLocally(entry.deviceId, entry.remoteSyncId, System.currentTimeMillis())
+                        }
+                    }
+                }
+                val remoteDevices = runCatching { fsRepo.observeDevices(uid).first() }.getOrDefault(emptyList())
+                remoteDevices.forEach { dev ->
+                    val existingDev = companionDao.getPairedDeviceById(dev.deviceId)
+                    companionDao.upsertPairedDevice(
+                        PairedDeviceEntity(
+                            deviceId = dev.deviceId,
+                            deviceName = if (dev.deviceId == localDeviceId) "This Device" else dev.displayName,
+                            modelName = dev.platformInfo,
+                            isOnline = true,
+                            lastSyncMs = dev.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
+                            consentGranted = dev.consentGranted,
+                            keyVersion = dev.keyVersion.toInt(),
+                            pendingRetryCount = existingDev?.pendingRetryCount ?: 0,
+                            connectionStatus = existingDev?.connectionStatus ?: "ONLINE",
+                            lastAttemptSyncMs = System.currentTimeMillis()
+                        )
+                    )
+                    val remoteItems = runCatching {
+                        fsRepo.observeDeviceVaultItems(uid, dev.deviceId).first()
+                    }.getOrDefault(emptyList())
+                    remoteItems.forEach { rItem ->
+                        mergeRemoteMetadataItem(dev.deviceId, rItem)
+                    }
+                    refreshDeviceTelemetry(dev.deviceId)
+                }
+            }
+
+            // Refresh relay snapshots across all known devices automatically
+            val allDevices = companionDao.observePairedDevices().first()
+            allDevices.forEach { dev ->
+                if (dev.consentGranted) {
+                    runCatching { fetchMetadataViaRelay(dev.deviceId) }
+                }
+                refreshDeviceTelemetry(dev.deviceId)
+            }
+            Unit
+        }
+    }
+
+    suspend fun ingestRelayFrame(rawJson: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val json = JSONObject(rawJson)
+            val type = json.optString("type", "")
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            when (type) {
+                "RELAY_SYNC_SNAPSHOT", "METADATA_BATCH_RESPONSE" -> {
+                    val devicesArr = json.optJSONArray("devices")
+                    if (devicesArr != null) {
+                        for (i in 0 until devicesArr.length()) {
+                            val d = devicesArr.optJSONObject(i) ?: continue
+                            val devId = d.optString("deviceId", "").ifBlank { continue }
+                            val existingDev = companionDao.getPairedDeviceById(devId)
+                            companionDao.upsertPairedDevice(
+                                PairedDeviceEntity(
+                                    deviceId = devId,
+                                    deviceName = if (devId == currentDeviceId()) "This Device" else d.optString("deviceName", "Linked Device"),
+                                    modelName = d.optString("modelName", existingDev?.modelName ?: "WebSocket Relay Peer"),
+                                    isOnline = d.optBoolean("isOnline", true),
+                                    lastSyncMs = d.optLong("lastSeenMs", System.currentTimeMillis()),
+                                    consentGranted = existingDev?.consentGranted ?: true,
+                                    keyVersion = existingDev?.keyVersion ?: 1,
+                                    pendingRetryCount = existingDev?.pendingRetryCount ?: 0,
+                                    connectionStatus = if (d.optBoolean("isOnline", true)) "ONLINE" else "OFFLINE",
+                                    lastAttemptSyncMs = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                    val itemsArr = json.optJSONArray("items")
+                    val fallbackDevId = json.optString("deviceId", "")
+                    if (itemsArr != null) {
+                        val touchedDevices = mutableSetOf<String>()
+                        for (i in 0 until itemsArr.length()) {
+                            val itemJson = itemsArr.optJSONObject(i) ?: continue
+                            val devId = itemJson.optString("deviceId", fallbackDevId).ifBlank { continue }
+                            upsertRelayItemJson(companionDao, devId, itemJson)
+                            touchedDevices.add(devId)
+                        }
+                        touchedDevices.forEach { refreshDeviceTelemetry(it) }
+                    }
+                }
+
+                "DEVICE_PRESENCE" -> {
+                    val devId = json.optString("deviceId", "").ifBlank { return@runCatching }
+                    val existingDev = companionDao.getPairedDeviceById(devId) ?: return@runCatching
+                    val isOnlineNow = json.optBoolean("isOnline", true)
+                    companionDao.upsertPairedDevice(
+                        existingDev.copy(
+                            isOnline = isOnlineNow,
+                            connectionStatus = if (isOnlineNow) "ONLINE" else "OFFLINE",
+                            lastAttemptSyncMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+
+                RelayCommandType.MARK_DELETED_LOCALLY.name -> {
+                    val deviceId = json.optString("deviceId", "").ifBlank { return@runCatching }
+                    val remoteSyncId = json.optString("remoteSyncId", "").ifBlank { return@runCatching }
+                    ensurePeerDeviceRegistered(companionDao, deviceId, json.optString("deviceName", ""))
+                    companionDao.markCompanionDeletedLocally(deviceId, remoteSyncId, System.currentTimeMillis())
+                    refreshDeviceTelemetry(deviceId)
+                }
+
+                RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA.name -> {
+                    val deviceId = json.optString("deviceId", "").ifBlank { return@runCatching }
+                    upsertRelayItemJson(companionDao, deviceId, json)
+                    refreshDeviceTelemetry(deviceId)
+                }
+            }
+            Unit
+        }
+    }
+
+    private suspend fun ensurePeerDeviceRegistered(
+        companionDao: CalcHistoryDao,
+        deviceId: String,
+        peerName: String
+    ) {
+        if (companionDao.getPairedDeviceById(deviceId) == null) {
+            companionDao.upsertPairedDevice(
+                PairedDeviceEntity(
+                    deviceId = deviceId,
+                    deviceName = if (deviceId == currentDeviceId()) "This Device"
+                    else peerName.ifBlank { "Linked Device (${deviceId.takeLast(4)})" },
+                    modelName = "WebSocket Relay Peer",
+                    isOnline = true,
+                    connectionStatus = "ONLINE"
+                )
+            )
+        }
+    }
+
+    private suspend fun upsertRelayItemJson(
+        companionDao: CalcHistoryDao,
+        deviceId: String,
+        json: JSONObject
+    ) {
+        val remoteSyncId = json.optString("remoteSyncId", "").ifBlank { return }
+        ensurePeerDeviceRegistered(companionDao, deviceId, json.optString("deviceName", ""))
+        val title = json.optString("title", "Synced_Media.jpg")
+        val folderName = json.optString("folderName", "Camera").ifBlank { "Camera" }
+        val isVideo = json.optBoolean("isVideo", false)
+        val deletedLocally = json.optBoolean("deletedLocally", false)
+        val deletedAt = if (json.has("deletedLocallyAtMs") && !json.isNull("deletedLocallyAtMs")) {
+            json.optLong("deletedLocallyAtMs")
+        } else null
+        val thumbB64 = json.optString("thumbnailBase64", "")
+            .ifBlank { json.optString("thumbnailBase64Preview", "") }
+        val thumbPath = if (thumbB64.isNotBlank()) saveDecodedThumbnailPreview(deviceId, thumbB64) else ""
+        val existing = companionDao.findCompanionBySyncId(deviceId, remoteSyncId)
+        val now = System.currentTimeMillis()
+
+        if (existing == null) {
+            companionDao.insertCompanionMedia(
+                CompanionMediaEntity(
+                    deviceId = deviceId,
+                    title = title,
+                    folderName = folderName,
+                    mimeType = if (isVideo) "video/mp4" else json.optString("mimeType", "image/jpeg"),
+                    isVideo = isVideo,
+                    sizeBytes = json.optLong("sizeBytes", 0L),
+                    isLockedInVault = true,
+                    isHiddenFromGallery = true,
+                    sampleResKey = if (isVideo) "video" else "alpine",
+                    updatedAtMs = now,
+                    remoteSyncId = remoteSyncId,
+                    deletedLocally = deletedLocally,
+                    deletedLocallyAtMs = deletedAt,
+                    syncState = if (deletedLocally) "DELETED_LOCALLY" else "SYNCED",
+                    thumbnailPreviewPath = thumbPath
+                )
+            )
+        } else {
+            if (deletedLocally && !existing.deletedLocally) {
+                companionDao.markCompanionDeletedLocally(deviceId, remoteSyncId, deletedAt ?: now)
+            }
+            if (thumbPath.isNotBlank() && existing.thumbnailPreviewPath.isBlank()) {
+                companionDao.refreshSyncedCompanionMedia(
+                    id = existing.id,
+                    title = existing.title,
+                    folderName = existing.folderName,
+                    mimeType = existing.mimeType,
+                    isVideo = existing.isVideo,
+                    sizeBytes = existing.sizeBytes,
+                    encryptedBackupPath = existing.encryptedBackupPath,
+                    thumbnailPreviewPath = thumbPath,
+                    syncState = if (existing.deletedLocally || deletedLocally) "DELETED_LOCALLY" else "SYNCED",
+                    retryCount = 0,
+                    lastSyncError = "",
+                    updatedAtMs = now
+                )
+            }
+        }
+    }
+
+    private suspend fun mergeRemoteMetadataItem(deviceId: String, rItem: com.example.core.data.remote.RemoteVaultItem) {
+        val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+        val syncId = rItem.remoteSyncId.ifBlank { rItem.id }
+        if (syncId.isBlank()) return
+        val existing = companionDao.findCompanionBySyncId(deviceId, syncId)
+        val now = rItem.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+        if (existing != null) {
+            if (rItem.deletedLocally && !existing.deletedLocally) {
+                companionDao.markCompanionDeletedLocally(deviceId, syncId, rItem.deletedLocallyAtMs ?: now)
+            }
+            return
+        }
+        val thumbPath = if (rItem.thumbnailBase64Preview.isNotBlank()) {
+            saveDecodedThumbnailPreview(deviceId, rItem.thumbnailBase64Preview)
+        } else ""
+        companionDao.insertCompanionMedia(
+            CompanionMediaEntity(
+                deviceId = deviceId,
+                title = rItem.title,
+                folderName = "Cloud Synced",
+                mimeType = rItem.mimeType,
+                isVideo = rItem.isVideo,
+                sizeBytes = rItem.sizeBytes,
+                isLockedInVault = true,
+                isHiddenFromGallery = true,
+                sampleResKey = if (rItem.isVideo) "video" else "alpine",
+                updatedAtMs = now,
+                remoteSyncId = syncId,
+                deletedLocally = rItem.deletedLocally,
+                deletedLocallyAtMs = rItem.deletedLocallyAtMs,
+                syncState = if (rItem.deletedLocally) "DELETED_LOCALLY" else "SYNCED",
+                thumbnailPreviewPath = thumbPath
+            )
+        )
+    }
+
+    private fun saveDecodedThumbnailPreview(deviceId: String, base64Thumb: String): String {
+        return runCatching {
+            val bytes = Base64.decode(base64Thumb, Base64.DEFAULT)
+            if (bytes.isEmpty() || bytes.size > 90_000) return ""
+            cryptoVaultManager.encryptAndStore(
+                namespace = masterThumbNamespace(deviceId),
+                plainBytes = bytes,
+                keyVersion = securityPreferences.state.value.keyVersion
+            ).absolutePath
+        }.getOrDefault("")
+    }
+
+    private suspend fun refreshDeviceTelemetry(deviceId: String) {
+        val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+        val dev = companionDao.getPairedDeviceById(deviceId) ?: return
+        val items = companionDao.getCompanionMediaForDeviceSnapshot(deviceId)
+        val retryCount = items.count { it.syncState == "RETRY_QUEUED" || it.syncState == "DELETE_RETRY_QUEUED" }
+        val networkOnline = vaultRelayClient?.isNetworkOnline() ?: true
+        val status = when {
+            !networkOnline -> "OFFLINE"
+            vaultRelayClient?.hasLiveRemoteTransport() == true -> "ONLINE"
+            retryCount > 0 -> "RECONNECTING"
+            else -> "ONLINE"
+        }
+        val now = System.currentTimeMillis()
+        companionDao.updateDeviceFleetTelemetry(
+            deviceId = deviceId,
+            isOnline = networkOnline,
+            connectionStatus = status,
+            pendingRetryCount = retryCount,
+            lastSyncMs = if (retryCount == 0) now else dev.lastSyncMs,
+            lastAttemptSyncMs = now
+        )
     }
 
     suspend fun decryptCompanionThumbnailBitmap(item: CompanionMediaEntity): Bitmap? =
@@ -904,6 +1394,22 @@ class VaultRepository(
                     plain.fill(0)
                 }
             }.getOrNull()
+        }
+
+    suspend fun decryptCompanionLightboxBitmap(item: CompanionMediaEntity, maxDim: Int = 1800): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (item.encryptedBackupPath.isNotBlank() && File(item.encryptedBackupPath).exists()) {
+                val hiRes = runCatching {
+                    cryptoVaultManager.decryptMediaThumbnail(
+                        filePath = item.encryptedBackupPath,
+                        expectedNamespace = masterBackupNamespace(item.deviceId),
+                        isVideo = item.isVideo,
+                        maxDimensionPx = maxDim
+                    )
+                }.getOrNull()
+                if (hiRes != null) return@withContext hiRes
+            }
+            decryptCompanionThumbnailBitmap(item)
         }
 
     suspend fun fetchMetadataViaRelay(deviceId: String): Result<List<RelayMediaMetadata>> {

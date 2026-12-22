@@ -1,12 +1,25 @@
 package com.example.core.data.remote
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.util.Base64
 import com.example.core.data.local.VaultDatabaseSwitcher
 import com.example.core.security.SecurityPreferences
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,7 +33,8 @@ import java.util.concurrent.TimeUnit
 enum class RelayConnectionStatus(val label: String) {
     DISCONNECTED("Disconnected"),
     CONNECTING("Connecting WS"),
-    CONNECTED_WS("WebSocket Connected"),
+    RECONNECTING("Auto-Reconnecting"),
+    CONNECTED_WS("WebSocket Live"),
     LOCAL_BRIDGE_READY("Relay Bridge Ready"),
     ERROR("Relay Error")
 }
@@ -49,13 +63,20 @@ data class RelayMediaMetadata(
     val rawStreamBlocked: Boolean = true
 )
 
+sealed interface RelaySyncSignal {
+    data class Reconnected(val endpointUrl: String) : RelaySyncSignal
+    data class IncomingRemoteUpdate(val rawPayload: String) : RelaySyncSignal
+}
+
 data class RelayState(
     val status: RelayConnectionStatus = RelayConnectionStatus.LOCAL_BRIDGE_READY,
     val endpointUrl: String = SecurityPreferences.DEFAULT_RELAY_WS_URL,
-    val lastCommandSummary: String = "Idle · Metadata & thumbnails only",
+    val lastCommandSummary: String = "Auto-sync ready · Metadata & thumbnails only",
     val lastMetadataCount: Int = 0,
     val lastTransferredBytes: Long = 0L,
     val lastUpdatedMs: Long = 0L,
+    val reconnectAttempt: Int = 0,
+    val isNetworkAvailable: Boolean = true,
     val rawVideoStreamingBlocked: Boolean = true
 )
 
@@ -83,7 +104,7 @@ object RelayTransferPolicy {
         if (thumbnailBytesSize < 0 || thumbnailBytesSize > MAX_THUMBNAIL_BYTES) {
             return Result.failure(
                 IllegalArgumentException(
-                    "Relay thumbnail payload (${thumbnailBytesSize} B) exceeds $MAX_THUMBNAIL_BYTES B cap" +
+                    "Relay thumbnail payload ($thumbnailBytesSize B) exceeds $MAX_THUMBNAIL_BYTES B cap" +
                         if (isVideo) " (video streams must remain thumbnail-only)." else "."
                 )
             )
@@ -93,20 +114,25 @@ object RelayTransferPolicy {
 }
 
 /**
- * WebSocket-based remote relay client supporting cross-network Master-to-Target command
- * dispatch and metadata + thumbnail-only transfers via OkHttp WebSockets, with seamless
- * loopback bridge support when offline or configured to the internal relay address.
+ * Real-time WebSocket relay client with exponential-backoff auto-reconnect,
+ * Android ConnectivityManager network observer, and automatic metadata-only sync triggers.
  */
 class VaultRelayClient(
+    private val context: Context? = null,
     private val databaseSwitcher: VaultDatabaseSwitcher,
     private val securityPreferences: SecurityPreferences,
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 ) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeWebSocket: WebSocket? = null
+    private var reconnectJob: Job? = null
+    private var autoReconnectEnabled: Boolean = true
+    private var reconnectAttempts: Int = 0
+    private var networkCallbackRegistered: Boolean = false
 
     private val _relayState = MutableStateFlow(
         RelayState(
@@ -116,10 +142,42 @@ class VaultRelayClient(
     )
     val relayState: StateFlow<RelayState> = _relayState.asStateFlow()
 
-    fun connect(endpointUrl: String = securityPreferences.state.value.relayServerUrl) {
+    private val _signals = MutableSharedFlow<RelaySyncSignal>(extraBufferCapacity = 16)
+    val signals: SharedFlow<RelaySyncSignal> = _signals.asSharedFlow()
+
+    fun startAutoSyncLifecycle() {
+        registerNetworkObserverIfPossible()
+        connect(securityPreferences.state.value.relayServerUrl)
+    }
+
+    fun isNetworkOnline(): Boolean {
+        val appCtx = context?.applicationContext ?: return true
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val activeNetwork = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNetwork)
+        if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return true
+        }
+        @Suppress("DEPRECATION")
+        return cm.activeNetworkInfo?.isConnected == true
+    }
+
+    fun hasLiveRemoteTransport(): Boolean =
+        activeWebSocket != null || _relayState.value.status == RelayConnectionStatus.CONNECTED_WS
+
+    fun connect(
+        endpointUrl: String = securityPreferences.state.value.relayServerUrl,
+        roomKey: String? = null
+    ) {
         val cleaned = endpointUrl.trim().ifBlank { SecurityPreferences.DEFAULT_RELAY_WS_URL }
         securityPreferences.setRelayServerUrl(cleaned)
-        disconnect(resetState = false)
+        if (!roomKey.isNullOrBlank()) {
+            securityPreferences.setRelayRoomKey(roomKey)
+        }
+        val activeRoomKey = securityPreferences.state.value.relayRoomKey
+        autoReconnectEnabled = true
+        reconnectJob?.cancel()
+        closeSocketOnly()
 
         if (!cleaned.startsWith("ws://") && !cleaned.startsWith("wss://")) {
             _relayState.value = _relayState.value.copy(
@@ -131,27 +189,43 @@ class VaultRelayClient(
             return
         }
 
+        val networkOnline = isNetworkOnline()
         if (cleaned == SecurityPreferences.DEFAULT_RELAY_WS_URL) {
+            reconnectAttempts = 0
             _relayState.value = _relayState.value.copy(
-                status = RelayConnectionStatus.LOCAL_BRIDGE_READY,
+                status = if (networkOnline) RelayConnectionStatus.LOCAL_BRIDGE_READY else RelayConnectionStatus.RECONNECTING,
                 endpointUrl = cleaned,
-                lastCommandSummary = "Relay loopback bridge active · Metadata & thumbs only",
+                reconnectAttempt = 0,
+                isNetworkAvailable = networkOnline,
+                lastCommandSummary = if (networkOnline) {
+                    "Auto-sync bridge active · Set wss:// server URL for cross-network WS"
+                } else {
+                    "Offline · Changes queued for automatic retry"
+                },
                 lastUpdatedMs = System.currentTimeMillis()
             )
+            if (networkOnline) {
+                _signals.tryEmit(RelaySyncSignal.Reconnected(cleaned))
+            }
             return
         }
 
         _relayState.value = _relayState.value.copy(
-            status = RelayConnectionStatus.CONNECTING,
+            status = if (reconnectAttempts > 0) RelayConnectionStatus.RECONNECTING else RelayConnectionStatus.CONNECTING,
             endpointUrl = cleaned,
-            lastCommandSummary = "Connecting to $cleaned...",
+            reconnectAttempt = reconnectAttempts,
+            isNetworkAvailable = networkOnline,
+            lastCommandSummary = "Connecting WS to $cleaned...",
             lastUpdatedMs = System.currentTimeMillis()
         )
 
         val deviceId = securityPreferences.state.value.deviceId.ifBlank { "master_client" }
+        val deviceName = securityPreferences.state.value.deviceDisplayName.ifBlank { "Android Device" }
         val request = Request.Builder()
             .url(cleaned)
             .header("X-CalcVault-Device-Id", deviceId)
+            .header("X-CalcVault-Device-Name", deviceName)
+            .header("X-CalcVault-Room-Key", activeRoomKey)
             .header("X-CalcVault-Metadata-Only", "true")
             .build()
 
@@ -159,12 +233,26 @@ class VaultRelayClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    reconnectAttempts = 0
                     _relayState.value = _relayState.value.copy(
                         status = RelayConnectionStatus.CONNECTED_WS,
                         endpointUrl = cleaned,
-                        lastCommandSummary = "WebSocket connected · Metadata-only channel open",
+                        reconnectAttempt = 0,
+                        isNetworkAvailable = true,
+                        lastCommandSummary = "Live WebSocket connected (Room: $activeRoomKey)",
                         lastUpdatedMs = System.currentTimeMillis()
                     )
+                    // Immediately announce presence & subscribe for room catch-up snapshot
+                    val hello = JSONObject().apply {
+                        put("type", "SUBSCRIBE_DEVICE_VAULT")
+                        put("roomKey", activeRoomKey)
+                        put("deviceId", deviceId)
+                        put("deviceName", deviceName)
+                        put("metadataOnly", true)
+                        put("allowRawVideoStream", false)
+                    }.toString()
+                    webSocket.send(hello)
+                    _signals.tryEmit(RelaySyncSignal.Reconnected(cleaned))
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -173,30 +261,92 @@ class VaultRelayClient(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     activeWebSocket = null
-                    _relayState.value = _relayState.value.copy(
-                        status = RelayConnectionStatus.LOCAL_BRIDGE_READY,
-                        endpointUrl = cleaned,
-                        lastCommandSummary = "Remote WS unreachable (${t.message?.take(36) ?: "offline"}) · Using local bridge",
-                        lastUpdatedMs = System.currentTimeMillis()
-                    )
+                    scheduleAutoReconnect(cleaned, t.message)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     activeWebSocket = null
-                    _relayState.value = _relayState.value.copy(
-                        status = RelayConnectionStatus.DISCONNECTED,
-                        endpointUrl = cleaned,
-                        lastCommandSummary = "WebSocket closed ($code)",
-                        lastUpdatedMs = System.currentTimeMillis()
-                    )
+                    if (autoReconnectEnabled && code != 1000) {
+                        scheduleAutoReconnect(cleaned, "WS closed $code")
+                    } else {
+                        _relayState.value = _relayState.value.copy(
+                            status = RelayConnectionStatus.DISCONNECTED,
+                            endpointUrl = cleaned,
+                            lastCommandSummary = "WebSocket closed ($code)",
+                            lastUpdatedMs = System.currentTimeMillis()
+                        )
+                    }
                 }
             }
         )
     }
 
-    fun disconnect(resetState: Boolean = true) {
-        activeWebSocket?.close(1000, "Master session closed")
+    private fun scheduleAutoReconnect(endpointUrl: String, errorMsg: String?) {
+        if (!autoReconnectEnabled) return
+        reconnectAttempts = (reconnectAttempts + 1).coerceAtMost(8)
+        val backoffMs = (1000L shl (reconnectAttempts - 1).coerceAtMost(4)).coerceAtMost(30_000L)
+        val netOnline = isNetworkOnline()
+        _relayState.value = _relayState.value.copy(
+            status = RelayConnectionStatus.RECONNECTING,
+            endpointUrl = endpointUrl,
+            reconnectAttempt = reconnectAttempts,
+            isNetworkAvailable = netOnline,
+            lastCommandSummary = "Auto-reconnecting WS (#$reconnectAttempts in ${backoffMs / 1000}s) · ${errorMsg?.take(28) ?: "retry"}",
+            lastUpdatedMs = System.currentTimeMillis()
+        )
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(backoffMs)
+            if (autoReconnectEnabled) {
+                connect(endpointUrl)
+            }
+        }
+    }
+
+    private fun registerNetworkObserverIfPossible() {
+        if (networkCallbackRegistered) return
+        val appCtx = context?.applicationContext ?: return
+        runCatching {
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(
+                request,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        _relayState.value = _relayState.value.copy(isNetworkAvailable = true)
+                        if (autoReconnectEnabled && activeWebSocket == null) {
+                            reconnectAttempts = 0
+                            connect(securityPreferences.state.value.relayServerUrl)
+                        } else {
+                            _signals.tryEmit(RelaySyncSignal.Reconnected(securityPreferences.state.value.relayServerUrl))
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        _relayState.value = _relayState.value.copy(
+                            isNetworkAvailable = false,
+                            status = RelayConnectionStatus.RECONNECTING,
+                            lastCommandSummary = "Network lost · Offline retry queue active",
+                            lastUpdatedMs = System.currentTimeMillis()
+                        )
+                    }
+                }
+            )
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun closeSocketOnly() {
+        activeWebSocket?.close(1000, "Replacing WebSocket")
         activeWebSocket = null
+    }
+
+    fun disconnect(resetState: Boolean = true) {
+        autoReconnectEnabled = false
+        reconnectJob?.cancel()
+        closeSocketOnly()
         if (resetState) {
             _relayState.value = _relayState.value.copy(
                 status = RelayConnectionStatus.DISCONNECTED,
@@ -303,7 +453,7 @@ class VaultRelayClient(
         val now = System.currentTimeMillis()
         securityPreferences.recordRelaySync(now)
         _relayState.value = _relayState.value.copy(
-            lastCommandSummary = "Fetched ${metadataItems.size} metadata+thumb preview(s) (${transferredBytes / 1024} KB · raw video blocked)",
+            lastCommandSummary = "Auto-synced ${metadataItems.size} metadata+thumb preview(s) (${transferredBytes / 1024} KB · raw video blocked)",
             lastMetadataCount = metadataItems.size,
             lastTransferredBytes = transferredBytes,
             lastUpdatedMs = now,
@@ -320,7 +470,7 @@ class VaultRelayClient(
         isVideo: Boolean,
         thumbnailBytes: ByteArray? = null,
         deletedLocally: Boolean = false
-    ): Result<String> {
+    ): Result<Boolean> {
         val thumbSize = thumbnailBytes?.size ?: 0
         val policyCheck = RelayTransferPolicy.validateCommandAndPayload(
             commandType = commandType,
@@ -334,7 +484,9 @@ class VaultRelayClient(
 
         val payloadJson = JSONObject().apply {
             put("type", commandType.name)
+            put("roomKey", securityPreferences.state.value.relayRoomKey)
             put("deviceId", deviceId)
+            put("deviceName", securityPreferences.state.value.deviceDisplayName.ifBlank { "Android Device" })
             put("remoteSyncId", remoteSyncId)
             put("title", title)
             put("isVideo", isVideo)
@@ -346,7 +498,7 @@ class VaultRelayClient(
             put("timestampMs", System.currentTimeMillis())
         }.toString()
 
-        activeWebSocket?.send(payloadJson)
+        val sentOverWs = activeWebSocket?.send(payloadJson) == true
         val now = System.currentTimeMillis()
         securityPreferences.recordRelaySync(now)
         _relayState.value = _relayState.value.copy(
@@ -354,7 +506,7 @@ class VaultRelayClient(
             lastTransferredBytes = _relayState.value.lastTransferredBytes + payloadJson.length,
             lastUpdatedMs = now
         )
-        return Result.success(payloadJson)
+        return Result.success(sentOverWs)
     }
 
     fun requestRawVideoStream(deviceId: String, remoteSyncId: String): Result<Unit> {
@@ -371,9 +523,10 @@ class VaultRelayClient(
             val json = JSONObject(text)
             val type = json.optString("type", "RELAY_EVENT")
             _relayState.value = _relayState.value.copy(
-                lastCommandSummary = "WS recv: $type",
+                lastCommandSummary = "WS live push: $type",
                 lastUpdatedMs = System.currentTimeMillis()
             )
+            _signals.tryEmit(RelaySyncSignal.IncomingRemoteUpdate(text))
         }
     }
 }

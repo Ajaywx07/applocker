@@ -234,4 +234,186 @@ class RubiVaultCoreTest {
             assertTrue(clipMeta.deletedLocally)
             assertTrue(clipMeta.rawStreamBlocked)
         }
+
+    @Test
+    fun `workmanager retry flush scheduler requires connected network constraint`() {
+        val req = com.example.core.sync.VaultSyncScheduler.buildRetryFlushRequest()
+        assertTrue(req.tags.contains(com.example.core.sync.VaultSyncScheduler.TAG_RETRY_FLUSH))
+        assertEquals(
+            com.example.core.sync.VaultAutoSyncWorker.ACTION_FLUSH_RETRY_QUEUE,
+            req.workSpec.input.getString(com.example.core.sync.VaultAutoSyncWorker.KEY_ACTION)
+        )
+        assertEquals(
+            androidx.work.NetworkType.CONNECTED,
+            req.workSpec.constraints.requiredNetworkType
+        )
+    }
+
+    @Test
+    fun `offline retry queue tracks pending count on device telemetry and clears on flush`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val deviceId = container.securityPreferences.state.value.deviceId
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            dao.upsertPairedDevice(
+                com.example.core.data.local.PairedDeviceEntity(
+                    deviceId = deviceId,
+                    deviceName = "This Device",
+                    modelName = "Test Phone"
+                )
+            )
+            dao.insertCompanionMedia(
+                com.example.core.data.local.CompanionMediaEntity(
+                    deviceId = deviceId,
+                    title = "Queued_Offline_Shot.jpg",
+                    folderName = "Camera",
+                    sizeBytes = 4096L,
+                    isLockedInVault = true,
+                    isHiddenFromGallery = true,
+                    remoteSyncId = "sync_retry_01",
+                    deletedLocally = false,
+                    syncState = "RETRY_QUEUED",
+                    retryCount = 1,
+                    lastSyncError = "Offline — queued for retry"
+                )
+            )
+
+            // Flushing when online resolves pending retry item and clears pendingRetryCount
+            val flushRes = container.vaultRepository.flushOfflineRetryQueue()
+            assertTrue(flushRes.isSuccess)
+            assertTrue(flushRes.getOrThrow() >= 1)
+
+            val flushedItem = dao.findCompanionBySyncId(deviceId, "sync_retry_01")
+            assertEquals("SYNCED", flushedItem?.syncState)
+            assertEquals(0, flushedItem?.retryCount)
+
+            val updatedDevice = dao.getPairedDeviceById(deviceId)
+            assertEquals(0, updatedDevice?.pendingRetryCount)
+        }
+
+    @Test
+    fun `incoming websocket relay frame auto-registers linked peer device and syncs master item`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            val peerId = "dev_remote_peer_99"
+            val pushJson = org.json.JSONObject()
+                .put("type", com.example.core.data.remote.RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA.name)
+                .put("deviceId", peerId)
+                .put("remoteSyncId", "sync_peer_img_1")
+                .put("title", "Peer_Portrait.jpg")
+                .put("isVideo", false)
+                .put("deletedLocally", false)
+                .toString()
+
+            container.vaultRepository.ingestRelayFrame(pushJson)
+
+            val peerDevice = dao.getPairedDeviceById(peerId)
+            assertTrue(peerDevice != null)
+            assertEquals("ONLINE", peerDevice?.connectionStatus)
+
+            val syncedItem = dao.findCompanionBySyncId(peerId, "sync_peer_img_1")
+            assertTrue(syncedItem != null)
+            assertEquals("Peer_Portrait.jpg", syncedItem?.title)
+            assertEquals("SYNCED", syncedItem?.syncState)
+            assertFalse(syncedItem!!.deletedLocally)
+
+            // Subsequent local-deletion relay frame marks Deleted Locally without erasing Master copy
+            val delJson = org.json.JSONObject()
+                .put("type", com.example.core.data.remote.RelayCommandType.MARK_DELETED_LOCALLY.name)
+                .put("deviceId", peerId)
+                .put("remoteSyncId", "sync_peer_img_1")
+                .put("deletedLocally", true)
+                .toString()
+
+            container.vaultRepository.ingestRelayFrame(delJson)
+            val afterLocalDel = dao.findCompanionBySyncId(peerId, "sync_peer_img_1")
+            assertTrue(afterLocalDel != null)
+            assertTrue(afterLocalDel!!.deletedLocally)
+            assertEquals("DELETED_LOCALLY", afterLocalDel.syncState)
+        }
+
+    @Test
+    fun `firestore config and RubiVault Cloudfire model mapping preserve parity`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbId = context.getString(R.string.firestore_database_id)
+        assertTrue(dbId.isNotBlank())
+        assertNotEquals("(default)", dbId)
+
+        assertEquals("RubiVault", com.example.core.data.remote.FirestoreMasterVaultRepository.COLLECTION_RUBIVAULT)
+        assertEquals("8Y1vaQViNmH2hOqg3pUx", com.example.core.data.remote.FirestoreMasterVaultRepository.MANUAL_CONSOLE_SEED_DOC_ID)
+
+        val cloudfireProp = com.example.core.data.remote.RubiVaultSyncRecord::class.java
+            .getMethod("getCloudfire")
+            .getAnnotation(com.google.firebase.firestore.PropertyName::class.java)
+        assertEquals("Cloudfire", cloudfireProp?.value)
+
+        val isVideoProp = com.example.core.data.remote.RemoteVaultItem::class.java
+            .getMethod("isVideo")
+            .getAnnotation(com.google.firebase.firestore.PropertyName::class.java)
+        assertEquals("isVideo", isVideoProp?.value)
+    }
+
+    @Test
+    fun `websocket relay snapshot catch-up frame registers devices and preserves deleted locally`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            container.securityPreferences.setRelayRoomKey("test-room-secret-01")
+            assertEquals("test-room-secret-01", container.securityPreferences.state.value.relayRoomKey)
+
+            val snapshotJson = org.json.JSONObject()
+                .put("type", "RELAY_SYNC_SNAPSHOT")
+                .put(
+                    "devices",
+                    org.json.JSONArray().put(
+                        org.json.JSONObject()
+                            .put("deviceId", "dev_ws_peer_77")
+                            .put("deviceName", "Girlfriend Phone")
+                            .put("modelName", "Pixel 9")
+                            .put("isOnline", true)
+                            .put("lastSeenMs", 123456789L)
+                    )
+                )
+                .put(
+                    "items",
+                    org.json.JSONArray().put(
+                        org.json.JSONObject()
+                            .put("deviceId", "dev_ws_peer_77")
+                            .put("remoteSyncId", "sync_snap_01")
+                            .put("title", "Beach_Selfie.jpg")
+                            .put("folderName", "Private")
+                            .put("isVideo", false)
+                            .put("deletedLocally", true)
+                            .put("deletedLocallyAtMs", 987654L)
+                    )
+                )
+                .toString()
+
+            container.vaultRepository.ingestRelayFrame(snapshotJson)
+
+            val dev = dao.getPairedDeviceById("dev_ws_peer_77")
+            assertTrue(dev != null)
+            assertEquals("Girlfriend Phone", dev?.deviceName)
+            assertEquals("ONLINE", dev?.connectionStatus)
+
+            val item = dao.findCompanionBySyncId("dev_ws_peer_77", "sync_snap_01")
+            assertTrue(item != null)
+            assertEquals("Beach_Selfie.jpg", item?.title)
+            assertEquals("Private", item?.folderName)
+            assertTrue(item!!.deletedLocally)
+            assertEquals("DELETED_LOCALLY", item.syncState)
+        }
 }
+
+
+

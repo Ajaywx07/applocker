@@ -168,8 +168,9 @@ interface CalcHistoryDao {
     @Query(
         "UPDATE companion_media SET title = :title, folderName = :folderName, mimeType = :mimeType, " +
             "isVideo = :isVideo, sizeBytes = :sizeBytes, isLockedInVault = 1, isHiddenFromGallery = 1, " +
-            "deletedLocally = 0, deletedLocallyAtMs = NULL, syncState = 'SYNCED', " +
+            "deletedLocally = 0, deletedLocallyAtMs = NULL, syncState = :syncState, " +
             "encryptedBackupPath = :encryptedBackupPath, thumbnailPreviewPath = :thumbnailPreviewPath, " +
+            "retryCount = :retryCount, lastSyncError = :lastSyncError, " +
             "updatedAtMs = :updatedAtMs WHERE id = :id"
     )
     suspend fun refreshSyncedCompanionMedia(
@@ -181,8 +182,30 @@ interface CalcHistoryDao {
         sizeBytes: Long,
         encryptedBackupPath: String,
         thumbnailPreviewPath: String,
+        syncState: String,
+        retryCount: Int,
+        lastSyncError: String,
         updatedAtMs: Long
     )
+
+    @Query("SELECT * FROM companion_media WHERE syncState IN ('RETRY_QUEUED', 'DELETE_RETRY_QUEUED') ORDER BY updatedAtMs ASC")
+    suspend fun getPendingRetryCompanionItems(): List<CompanionMediaEntity>
+
+    @Query("UPDATE companion_media SET syncState = :syncState, retryCount = :retryCount, lastSyncError = :lastError, updatedAtMs = :now WHERE id = :id")
+    suspend fun updateCompanionRetryState(id: Long, syncState: String, retryCount: Int, lastError: String, now: Long)
+
+    @Query("UPDATE paired_devices SET isOnline = :isOnline, connectionStatus = :connectionStatus, pendingRetryCount = :pendingRetryCount, lastSyncMs = :lastSyncMs, lastAttemptSyncMs = :lastAttemptSyncMs WHERE deviceId = :deviceId")
+    suspend fun updateDeviceFleetTelemetry(
+        deviceId: String,
+        isOnline: Boolean,
+        connectionStatus: String,
+        pendingRetryCount: Int,
+        lastSyncMs: Long,
+        lastAttemptSyncMs: Long
+    )
+
+    @Query("SELECT * FROM paired_devices WHERE deviceId = :deviceId LIMIT 1")
+    suspend fun getPairedDeviceById(deviceId: String): PairedDeviceEntity?
 
     @Query("DELETE FROM companion_media WHERE id = :id AND deviceId = :deviceId")
     suspend fun deleteCompanionMedia(id: Long, deviceId: String)

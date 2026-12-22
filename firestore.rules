@@ -68,6 +68,62 @@ service cloud.firestore {
         data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidRubiVaultEntry(data, uid) {
+      return data.userId is string && data.userId == uid &&
+        data.Cloudfire is string && data.Cloudfire.size() <= 2000 &&
+        (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128)) &&
+        (!('remoteSyncId' in data) || (data.remoteSyncId is string && data.remoteSyncId.size() <= 128)) &&
+        (!('mediaTitle' in data) || (data.mediaTitle is string && data.mediaTitle.size() <= 120)) &&
+        (!('folderName' in data) || (data.folderName is string && data.folderName.size() <= 64)) &&
+        (!('syncStatus' in data) || (data.syncStatus is string && data.syncStatus.size() <= 32)) &&
+        (!('vaultCount' in data) || (data.vaultCount is int && data.vaultCount >= 0 && data.vaultCount <= 100000)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isManualConsoleSeedClaimable(docId, data) {
+      return docId == '8Y1vaQViNmH2hOqg3pUx' &&
+        !('userId' in data) &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'ajaywx07@gmail.com';
+    }
+
+    // --- Top-Level RubiVault Sync Collection (Cloudfire field) ---
+    match /RubiVault/{docId} {
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(docId) &&
+        (resource.data.userId == request.auth.uid || isManualConsoleSeedClaimable(docId, resource.data));
+
+      allow create: if isSignedIn() &&
+        isValidId(docId) &&
+        incoming().keys().hasAll(['userId', 'Cloudfire', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly([
+          'userId', 'deviceId', 'Cloudfire', 'remoteSyncId',
+          'mediaTitle', 'folderName', 'syncStatus', 'vaultCount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidRubiVaultEntry(incoming(), request.auth.uid);
+
+      allow update: if isSignedIn() &&
+        isValidId(docId) &&
+        (
+          (existing().userId == request.auth.uid &&
+           incoming().userId == existing().userId &&
+           (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt))
+          ||
+          isManualConsoleSeedClaimable(docId, existing())
+        ) &&
+        incoming().keys().hasAll(['userId', 'Cloudfire', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly([
+          'userId', 'deviceId', 'Cloudfire', 'remoteSyncId',
+          'mediaTitle', 'folderName', 'syncStatus', 'vaultCount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidRubiVaultEntry(incoming(), request.auth.uid);
+
+      allow delete: if isSignedIn() && isValidId(docId) && resource.data.userId == request.auth.uid;
+    }
+
     // --- Paired Device Registry ---
     match /users/{userId}/devices/{deviceId} {
       allow list: if isOwner(userId);
@@ -82,8 +138,8 @@ service cloud.firestore {
         ]) &&
         incoming().keys().hasOnly([
           'userId', 'deviceId', 'displayName', 'platformInfo',
-          'consentGranted', 'removePublicCopyDefault', 'keyVersion',
-          'vaultCount', 'createdAt', 'updatedAt'
+          'consentGranted', 'removePublicCopyDefault', 'retainOnLocalDelete',
+          'keyVersion', 'vaultCount', 'createdAt', 'updatedAt'
         ]) &&
         isValidDeviceRecord(incoming(), userId, deviceId);
 
@@ -95,7 +151,8 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'platformInfo', 'consentGranted',
-          'removePublicCopyDefault', 'keyVersion', 'vaultCount', 'updatedAt'
+          'removePublicCopyDefault', 'retainOnLocalDelete',
+          'keyVersion', 'vaultCount', 'updatedAt'
         ]);
 
       allow delete: if isOwner(userId) && isValidId(deviceId);
@@ -114,9 +171,11 @@ service cloud.firestore {
             'removedFromPublicGallery', 'createdAt', 'updatedAt'
           ]) &&
           incoming().keys().hasOnly([
-            'userId', 'deviceId', 'title', 'mimeType', 'sizeBytes',
-            'cipherAlgo', 'keyVersion', 'folderNamespace', 'sourceType',
-            'removedFromPublicGallery', 'createdAt', 'updatedAt'
+            'userId', 'deviceId', 'remoteSyncId', 'title', 'mimeType',
+            'isVideo', 'sizeBytes', 'cipherAlgo', 'keyVersion',
+            'folderNamespace', 'folderName', 'sourceType',
+            'removedFromPublicGallery', 'deletedLocally', 'deletedLocallyAtMs',
+            'syncStatus', 'thumbnailBase64Preview', 'createdAt', 'updatedAt'
           ]) &&
           isValidRemoteVaultItem(incoming(), userId, deviceId) &&
           exists(/databases/$(database)/documents/users/$(userId)/devices/$(deviceId));
@@ -130,7 +189,9 @@ service cloud.firestore {
           incoming().folderNamespace == existing().folderNamespace &&
           incoming().createdAt == existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'title', 'keyVersion', 'removedFromPublicGallery', 'updatedAt'
+            'title', 'folderName', 'keyVersion', 'removedFromPublicGallery',
+            'deletedLocally', 'deletedLocallyAtMs', 'syncStatus',
+            'thumbnailBase64Preview', 'updatedAt'
           ]);
 
         allow delete: if isOwner(userId) && isValidId(deviceId) && isValidId(itemId);

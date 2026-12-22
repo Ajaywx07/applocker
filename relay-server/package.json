@@ -1,0 +1,15 @@
+{
+  "name": "rubivault-websocket-relay",
+  "version": "1.0.0",
+  "description": "Metadata-only & encrypted-thumbnail WebSocket relay server for CalcVault / RubiVault multi-device Master Console.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

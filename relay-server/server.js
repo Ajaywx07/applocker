@@ -1,0 +1,409 @@
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const { WebSocketServer } = require("ws");
+
+const PORT = parseInt(process.env.PORT || "8080", 10);
+const STORE_FILE = process.env.RELAY_STORE_FILE || path.join(__dirname, "data", "relay-store.json");
+const MAX_THUMBNAIL_BYTES = 65536;
+const HEARTBEAT_MS = 25000;
+
+/**
+ * In-memory room store backed by disk persistence:
+ * rooms[roomKey] = {
+ *   devices: { [deviceId]: { deviceId, deviceName, modelName, lastSeenMs } },
+ *   items: { ["deviceId::remoteSyncId"]: { ...metadata, thumbnailBase64, deletedLocally, ... } }
+ * }
+ */
+let store = { rooms: {} };
+let saveTimer = null;
+
+function ensureStoreLoaded() {
+  try {
+    const dir = path.dirname(STORE_FILE);
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(STORE_FILE)) {
+      const raw = fs.readFileSync(STORE_FILE, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.rooms === "object") {
+        store = parsed;
+      }
+    }
+  } catch (err) {
+    console.warn("[Relay] Could not load store file, starting fresh:", err.message);
+  }
+}
+
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      const dir = path.dirname(STORE_FILE);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${STORE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
+      fs.renameSync(tmp, STORE_FILE);
+    } catch (err) {
+      console.error("[Relay] Failed to persist store:", err.message);
+    }
+  }, 500);
+}
+
+function getRoom(roomKey) {
+  const safeRoom = sanitizeRoomKey(roomKey);
+  if (!store.rooms[safeRoom]) {
+    store.rooms[safeRoom] = { devices: {}, items: {} };
+  }
+  return store.rooms[safeRoom];
+}
+
+function sanitizeRoomKey(raw) {
+  const cleaned = String(raw || "rubivault-main-room")
+    .trim()
+    .replace(/[^a-zA-Z0-9_\-:.]/g, "_")
+    .slice(0, 96);
+  return cleaned || "rubivault-main-room";
+}
+
+function sanitizeId(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_\-]/g, "_")
+    .slice(0, 128);
+}
+
+function base64DecodedLength(b64) {
+  if (!b64 || typeof b64 !== "string") return 0;
+  try {
+    return Buffer.from(b64, "base64").length;
+  } catch {
+    return 0;
+  }
+}
+
+ensureStoreLoaded();
+
+// Map<WebSocket, { roomKey, deviceId, deviceName, isAlive }>
+const clients = new Map();
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/health" || req.url === "/") {
+    let totalDevices = 0;
+    let totalItems = 0;
+    for (const room of Object.values(store.rooms)) {
+      totalDevices += Object.keys(room.devices || {}).length;
+      totalItems += Object.keys(room.items || {}).length;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        service: "RubiVault WebSocket Relay",
+        activeConnections: clients.size,
+        rooms: Object.keys(store.rooms).length,
+        devices: totalDevices,
+        items: totalItems,
+        rawVideoStreamingAllowed: false,
+        maxThumbnailBytes: MAX_THUMBNAIL_BYTES,
+      })
+    );
+    return;
+  }
+  res.writeHead(404, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "Not found. Connect via WebSocket (wss://...)" }));
+});
+
+const wss = new WebSocketServer({ server, maxPayload: 512 * 1024 });
+
+function sendJson(ws, payloadObj) {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payloadObj));
+  }
+}
+
+function broadcastToRoom(roomKey, payloadObj, excludeWs = null) {
+  const serialized = JSON.stringify(payloadObj);
+  for (const [sock, meta] of clients.entries()) {
+    if (sock !== excludeWs && sock.readyState === sock.OPEN && meta.roomKey === roomKey) {
+      sock.send(serialized);
+    }
+  }
+}
+
+function sendSnapshotToClient(ws, roomKey, targetDeviceId = null) {
+  const room = getRoom(roomKey);
+  const allItems = Object.values(room.items || {}).filter(
+    (it) => !targetDeviceId || it.deviceId === targetDeviceId
+  );
+  const devicesList = Object.values(room.devices || {});
+  sendJson(ws, {
+    type: "RELAY_SYNC_SNAPSHOT",
+    roomKey,
+    devices: devicesList,
+    items: allItems,
+    count: allItems.length,
+    rawVideoStreamingBlocked: true,
+    timestampMs: Date.now(),
+  });
+}
+
+wss.on("connection", (ws, req) => {
+  const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const headerRoom = req.headers["x-calcVault-room-key".toLowerCase()] || reqUrl.searchParams.get("room");
+  const headerDevice = req.headers["x-calcvault-device-id"] || reqUrl.searchParams.get("deviceId") || "";
+  const headerName = req.headers["x-calcvault-device-name"] || "";
+
+  const meta = {
+    roomKey: sanitizeRoomKey(headerRoom),
+    deviceId: sanitizeId(headerDevice),
+    deviceName: String(headerName || "").trim().slice(0, 60),
+    isAlive: true,
+  };
+  clients.set(ws, meta);
+
+  console.log(`[Relay] Connected device=${meta.deviceId || "pending"} room=${meta.roomKey}`);
+
+  ws.on("pong", () => {
+    meta.isAlive = true;
+  });
+
+  ws.on("message", (rawBuffer) => {
+    let msg;
+    try {
+      msg = JSON.parse(rawBuffer.toString("utf8"));
+    } catch {
+      sendJson(ws, { type: "RELAY_ERROR", error: "Malformed JSON frame" });
+      return;
+    }
+
+    const type = String(msg.type || "");
+    if (type === "RAW_VIDEO_STREAM" || msg.requestsRawStream === true || msg.allowRawVideoStream === true) {
+      sendJson(ws, {
+        type: "POLICY_REJECTED",
+        error: "Raw video streaming over relay is strictly disabled. Metadata and <=64KB thumbnails only.",
+      });
+      return;
+    }
+
+    if (msg.roomKey) {
+      meta.roomKey = sanitizeRoomKey(msg.roomKey);
+    }
+    const room = getRoom(meta.roomKey);
+
+    if (type === "SUBSCRIBE_DEVICE_VAULT") {
+      const devId = sanitizeId(msg.deviceId || meta.deviceId);
+      if (devId) {
+        meta.deviceId = devId;
+        meta.deviceName = String(msg.deviceName || meta.deviceName || `Device ${devId.slice(-4)}`).slice(0, 60);
+        room.devices[devId] = {
+          deviceId: devId,
+          deviceName: meta.deviceName,
+          modelName: String(msg.modelName || "Linked Android Device").slice(0, 60),
+          lastSeenMs: Date.now(),
+          isOnline: true,
+        };
+        scheduleSave();
+        broadcastToRoom(
+          meta.roomKey,
+          { type: "DEVICE_PRESENCE", deviceId: devId, isOnline: true, timestampMs: Date.now() },
+          ws
+        );
+      }
+      // Immediately send full missed-update snapshot so Master Vault stays updated on app open
+      sendSnapshotToClient(ws, meta.roomKey);
+      return;
+    }
+
+    if (type === "PUSH_ENCRYPTED_COPY_METADATA") {
+      const devId = sanitizeId(msg.deviceId || meta.deviceId);
+      const remoteSyncId = sanitizeId(msg.remoteSyncId);
+      if (!devId || !remoteSyncId) {
+        sendJson(ws, { type: "RELAY_ERROR", error: "Missing deviceId or remoteSyncId" });
+        return;
+      }
+
+      const thumbB64 = String(msg.thumbnailBase64 || "");
+      const thumbSize = base64DecodedLength(thumbB64);
+      if (thumbSize > MAX_THUMBNAIL_BYTES) {
+        sendJson(ws, {
+          type: "POLICY_REJECTED",
+          error: `Thumbnail size ${thumbSize}B exceeds ${MAX_THUMBNAIL_BYTES}B relay cap.`,
+        });
+        return;
+      }
+
+      const devName = String(msg.deviceName || room.devices[devId]?.deviceName || `Device ${devId.slice(-4)}`).slice(0, 60);
+      room.devices[devId] = {
+        deviceId: devId,
+        deviceName: devName,
+        modelName: String(msg.modelName || room.devices[devId]?.modelName || "Linked Android Device").slice(0, 60),
+        lastSeenMs: Date.now(),
+        isOnline: true,
+      };
+
+      const itemKey = `${devId}::${remoteSyncId}`;
+      const existing = room.items[itemKey] || {};
+      const record = {
+        deviceId: devId,
+        deviceName: devName,
+        remoteSyncId,
+        title: String(msg.title || existing.title || "Locked_Media.jpg").slice(0, 120),
+        folderName: String(msg.folderName || existing.folderName || "Camera").slice(0, 64),
+        mimeType: msg.isVideo ? "video/mp4" : String(msg.mimeType || existing.mimeType || "image/jpeg"),
+        isVideo: Boolean(msg.isVideo),
+        sizeBytes: Number(msg.sizeBytes || existing.sizeBytes || 0),
+        deletedLocally: Boolean(msg.deletedLocally || existing.deletedLocally || false),
+        deletedLocallyAtMs: existing.deletedLocallyAtMs || null,
+        thumbnailBase64: thumbB64 || existing.thumbnailBase64 || "",
+        timestampMs: Number(msg.timestampMs || Date.now()),
+        allowRawVideoStream: false,
+      };
+      room.items[itemKey] = record;
+      scheduleSave();
+
+      broadcastToRoom(
+        meta.roomKey,
+        {
+          type: "PUSH_ENCRYPTED_COPY_METADATA",
+          ...record,
+        },
+        ws
+      );
+
+      sendJson(ws, {
+        type: "PUSH_ACK",
+        remoteSyncId,
+        deviceId: devId,
+        timestampMs: Date.now(),
+      });
+      return;
+    }
+
+    if (type === "MARK_DELETED_LOCALLY") {
+      // Persistent Storage (No Cascade Deletion): NEVER delete stored Master Vault item; mark flag only
+      const devId = sanitizeId(msg.deviceId || meta.deviceId);
+      const remoteSyncId = sanitizeId(msg.remoteSyncId);
+      if (!devId || !remoteSyncId) return;
+
+      const itemKey = `${devId}::${remoteSyncId}`;
+      const existing = room.items[itemKey];
+      const deletedAtMs = Number(msg.timestampMs || Date.now());
+      if (existing) {
+        existing.deletedLocally = true;
+        existing.deletedLocallyAtMs = deletedAtMs;
+        existing.timestampMs = deletedAtMs;
+        room.items[itemKey] = existing;
+      } else {
+        room.items[itemKey] = {
+          deviceId: devId,
+          remoteSyncId,
+          title: String(msg.title || "Locked_Media.jpg").slice(0, 120),
+          folderName: "Camera",
+          isVideo: Boolean(msg.isVideo),
+          deletedLocally: true,
+          deletedLocallyAtMs: deletedAtMs,
+          thumbnailBase64: "",
+          timestampMs: deletedAtMs,
+        };
+      }
+      scheduleSave();
+
+      broadcastToRoom(
+        meta.roomKey,
+        {
+          type: "MARK_DELETED_LOCALLY",
+          deviceId: devId,
+          remoteSyncId,
+          title: room.items[itemKey].title,
+          isVideo: room.items[itemKey].isVideo,
+          deletedLocally: true,
+          deletedLocallyAtMs: deletedAtMs,
+          timestampMs: deletedAtMs,
+        },
+        ws
+      );
+      return;
+    }
+
+    if (type === "FETCH_METADATA_AND_THUMBS") {
+      const targetDeviceId = msg.targetDeviceId ? sanitizeId(msg.targetDeviceId) : null;
+      sendSnapshotToClient(ws, meta.roomKey, targetDeviceId);
+      // Also notify online target peers to push any fresh local updates
+      broadcastToRoom(
+        meta.roomKey,
+        {
+          type: "FETCH_METADATA_AND_THUMBS",
+          targetDeviceId: targetDeviceId || "",
+          metadataOnly: true,
+          allowRawVideoStream: false,
+          timestampMs: Date.now(),
+        },
+        ws
+      );
+      return;
+    }
+
+    if (type === "METADATA_BATCH_RESPONSE" && Array.isArray(msg.items)) {
+      const devId = sanitizeId(msg.deviceId || meta.deviceId);
+      if (!devId) return;
+      for (const item of msg.items) {
+        const syncId = sanitizeId(item.remoteSyncId);
+        if (!syncId) continue;
+        const thumbB64 = String(item.thumbnailBase64Preview || item.thumbnailBase64 || "");
+        if (base64DecodedLength(thumbB64) > MAX_THUMBNAIL_BYTES) continue;
+        const itemKey = `${devId}::${syncId}`;
+        const existing = room.items[itemKey] || {};
+        room.items[itemKey] = {
+          deviceId: devId,
+          remoteSyncId: syncId,
+          title: String(item.title || existing.title || "Locked_Media.jpg").slice(0, 120),
+          folderName: String(item.folderName || existing.folderName || "Camera").slice(0, 64),
+          mimeType: String(item.mimeType || existing.mimeType || "image/jpeg"),
+          isVideo: Boolean(item.isVideo),
+          sizeBytes: Number(item.sizeBytes || existing.sizeBytes || 0),
+          deletedLocally: Boolean(item.deletedLocally || existing.deletedLocally || false),
+          deletedLocallyAtMs: item.deletedLocallyAtMs || existing.deletedLocallyAtMs || null,
+          thumbnailBase64: thumbB64 || existing.thumbnailBase64 || "",
+          timestampMs: Date.now(),
+        };
+      }
+      scheduleSave();
+      broadcastToRoom(meta.roomKey, { ...msg, deviceId: devId }, ws);
+    }
+  });
+
+  ws.on("close", () => {
+    const devId = meta.deviceId;
+    const room = getRoom(meta.roomKey);
+    if (devId && room.devices[devId]) {
+      room.devices[devId].isOnline = false;
+      room.devices[devId].lastSeenMs = Date.now();
+      scheduleSave();
+      broadcastToRoom(
+        meta.roomKey,
+        { type: "DEVICE_PRESENCE", deviceId: devId, isOnline: false, timestampMs: Date.now() },
+        ws
+      );
+    }
+    clients.delete(ws);
+  });
+});
+
+const heartbeatInterval = setInterval(() => {
+  for (const [ws, meta] of clients.entries()) {
+    if (!meta.isAlive) {
+      clients.delete(ws);
+      ws.terminate();
+      continue;
+    }
+    meta.isAlive = false;
+    ws.ping();
+  }
+}, HEARTBEAT_MS);
+
+wss.on("close", () => clearInterval(heartbeatInterval));
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`[Relay] RubiVault WebSocket Relay listening on port ${PORT}`);
+});

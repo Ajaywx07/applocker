@@ -8,7 +8,8 @@ import com.example.RubiVaultApp
 /**
  * WorkManager background worker that encrypts & pushes newly locked Primary Vault items
  * (and their compact thumbnail previews + metadata) to the central Master repository,
- * and propagates `Deleted Locally` status flags without cascading remote deletions.
+ * propagates `Deleted Locally` status flags without cascading remote deletions,
+ * and drains the offline retry queue when connectivity resumes.
  */
 class VaultAutoSyncWorker(
     appContext: Context,
@@ -36,6 +37,11 @@ class VaultAutoSyncWorker(
                 if (outcome.isSuccess) Result.success() else Result.retry()
             }
 
+            ACTION_FLUSH_RETRY_QUEUE -> {
+                val outcome = container.vaultRepository.flushOfflineRetryQueue()
+                if (outcome.isSuccess) Result.success() else Result.retry()
+            }
+
             else -> Result.failure()
         }
     }
@@ -48,5 +54,6 @@ class VaultAutoSyncWorker(
 
         const val ACTION_SYNC_LOCKED_MEDIA = "ACTION_SYNC_LOCKED_MEDIA"
         const val ACTION_MARK_DELETED_LOCALLY = "ACTION_MARK_DELETED_LOCALLY"
+        const val ACTION_FLUSH_RETRY_QUEUE = "ACTION_FLUSH_RETRY_QUEUE"
     }
 }

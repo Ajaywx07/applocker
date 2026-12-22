@@ -29,6 +29,9 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val securityState by container.securityPreferences.state.collectAsStateWithLifecycle()
+            LaunchedEffect(Unit) {
+                container.vaultRepository.syncAllLinkedDevicesNow()
+            }
             val calculatorViewModel: CalculatorViewModel = viewModel(
                 factory = viewModelFactory {
                     initializer {

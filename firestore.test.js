@@ -203,3 +203,63 @@ test("Gallery requests start PENDING and lock permanently on terminal LOCKED/DEC
     })
   );
 });
+
+test("RubiVault collection enforces userId isolation, Cloudfire string field, and query parity", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+
+  // Unauthenticated read/write must fail
+  await assertFails(unauthDb.collection("RubiVault").where("userId", "==", ALICE_UID).get());
+  await assertFails(
+    unauthDb.collection("RubiVault").doc("device_dev1").set({
+      userId: ALICE_UID,
+      deviceId: DEVICE_A,
+      Cloudfire: "LOCKED | Camera | test.jpg",
+      syncStatus: "SYNCED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Authenticated owner create with valid Cloudfire field succeeds
+  const docRef = aliceDb.collection("RubiVault").doc(`item_${DEVICE_A}_sync1`);
+  await assertSucceeds(
+    docRef.set({
+      userId: ALICE_UID,
+      deviceId: DEVICE_A,
+      remoteSyncId: "sync1",
+      mediaTitle: "secret.jpg",
+      folderName: "Camera",
+      Cloudfire: "LOCKED | Camera | secret.jpg",
+      syncStatus: "SYNCED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Valid update preserving createdAt succeeds
+  await assertSucceeds(
+    docRef.update({
+      userId: ALICE_UID,
+      deviceId: DEVICE_A,
+      remoteSyncId: "sync1",
+      mediaTitle: "secret.jpg",
+      folderName: "Camera",
+      Cloudfire: "DELETED_LOCALLY | Camera | secret.jpg",
+      syncStatus: "DELETED_LOCALLY",
+      createdAt: now,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Filtered query matches Kotlin observeRubiVaultEntries()
+  await assertSucceeds(aliceDb.collection("RubiVault").where("userId", "==", ALICE_UID).get());
+
+  // Unfiltered list query or cross-user read/write fails
+  await assertFails(aliceDb.collection("RubiVault").get());
+  await assertFails(bobDb.collection("RubiVault").doc(`item_${DEVICE_A}_sync1`).get());
+  await assertFails(bobDb.collection("RubiVault").where("userId", "==", ALICE_UID).get());
+});
+

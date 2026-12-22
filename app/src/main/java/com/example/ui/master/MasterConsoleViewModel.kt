@@ -7,6 +7,7 @@ import com.example.core.data.local.CompanionMediaEntity
 import com.example.core.data.local.PairedDeviceEntity
 import com.example.core.data.local.VaultRepository
 import com.example.core.data.remote.RelayState
+import com.example.core.data.remote.RelaySyncSignal
 import com.example.core.data.remote.VaultRelayClient
 import com.example.core.security.SecureActivityGuard
 import com.example.core.security.SecurityPreferences
@@ -25,7 +26,7 @@ import kotlinx.coroutines.launch
 
 enum class MasterDeletionFilter(val label: String) {
     ALL("All Items"),
-    ACTIVE_ONLY("Active on Device"),
+    ACTIVE_ONLY("On Device"),
     DELETED_LOCALLY("Deleted Locally")
 }
 
@@ -38,8 +39,14 @@ class MasterConsoleViewModel(
     private val _selectedDeviceId = MutableStateFlow<String?>(null)
     val selectedDeviceId: StateFlow<String?> = _selectedDeviceId.asStateFlow()
 
-    private val _activeTab = MutableStateFlow(0) // 0 = Device Vault Folders, 1 = Target Device Gallery (Opt-In)
+    private val _activeTab = MutableStateFlow(0) // 0 = Device Vault Gallery, 1 = Target Device Gallery (Opt-In)
     val activeTab: StateFlow<Int> = _activeTab.asStateFlow()
+
+    private val _isGridView = MutableStateFlow(true)
+    val isGridView: StateFlow<Boolean> = _isGridView.asStateFlow()
+
+    private val _lightboxItemId = MutableStateFlow<Long?>(null)
+    val lightboxItemId: StateFlow<Long?> = _lightboxItemId.asStateFlow()
 
     private val _selectedFolderFilter = MutableStateFlow<String?>(null)
     val selectedFolderFilter: StateFlow<String?> = _selectedFolderFilter.asStateFlow()
@@ -51,6 +58,7 @@ class MasterConsoleViewModel(
     val selectedGalleryIds: StateFlow<Set<Long>> = _selectedGalleryIds.asStateFlow()
 
     private val thumbCache = mutableMapOf<String, Bitmap>()
+    private val lightboxCache = mutableMapOf<String, Bitmap>()
     private val _thumbVersion = MutableStateFlow(0)
     val thumbVersion: StateFlow<Int> = _thumbVersion.asStateFlow()
 
@@ -75,14 +83,47 @@ class MasterConsoleViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     init {
+        // Automatically fetch & flush retry queue on Master Console open — zero manual action needed
         viewModelScope.launch {
-            vaultRepository.ensureInitialPairedDevices()
+            vaultRepository.syncAllLinkedDevicesNow()
+        }
+        viewModelScope.launch {
+            vaultRelayClient.signals.collect { signal ->
+                when (signal) {
+                    is RelaySyncSignal.Reconnected -> vaultRepository.syncAllLinkedDevicesNow()
+                    is RelaySyncSignal.IncomingRemoteUpdate -> vaultRepository.ingestRelayFrame(signal.rawPayload)
+                }
+            }
+        }
+    }
+
+    fun syncNowSilent() {
+        viewModelScope.launch {
+            vaultRepository.syncAllLinkedDevicesNow()
+        }
+    }
+
+    fun flushRetryQueueManually() {
+        viewModelScope.launch {
+            val res = vaultRepository.flushOfflineRetryQueue()
+            res.fold(
+                onSuccess = { count ->
+                    _events.emit(
+                        if (count > 0) "Flushed $count queued item(s) to Master Vault"
+                        else "Checked offline retry queue"
+                    )
+                },
+                onFailure = { err ->
+                    _events.emit(err.message ?: "Retry queue still waiting for connection")
+                }
+            )
         }
     }
 
     fun selectDevice(deviceId: String?) {
         _selectedDeviceId.value = deviceId
         _activeTab.value = 0
+        _lightboxItemId.value = null
         _selectedFolderFilter.value = null
         _deletionFilter.value = MasterDeletionFilter.ALL
         _selectedGalleryIds.value = emptySet()
@@ -91,6 +132,18 @@ class MasterConsoleViewModel(
     fun selectTab(tabIndex: Int) {
         _activeTab.value = tabIndex
         _selectedGalleryIds.value = emptySet()
+    }
+
+    fun toggleGridView() {
+        _isGridView.value = !_isGridView.value
+    }
+
+    fun openLightbox(itemId: Long) {
+        _lightboxItemId.value = itemId
+    }
+
+    fun closeLightbox() {
+        _lightboxItemId.value = null
     }
 
     fun selectFolderFilter(folder: String?) {
@@ -124,16 +177,16 @@ class MasterConsoleViewModel(
         securityPreferences.setAutoSyncOnLockEnabled(enabled)
         viewModelScope.launch {
             _events.emit(
-                if (enabled) "WorkManager Background Auto-Sync enabled"
-                else "WorkManager Background Auto-Sync paused"
+                if (enabled) "Automatic Master Vault sync enabled"
+                else "Automatic Master Vault sync paused"
             )
         }
     }
 
-    fun connectRelay(url: String) {
-        vaultRelayClient.connect(url)
+    fun connectRelay(url: String, roomKey: String = securityPreferences.state.value.relayRoomKey) {
+        vaultRelayClient.connect(url, roomKey)
         viewModelScope.launch {
-            _events.emit("Relay endpoint updated: ${url.trim()}")
+            _events.emit("Relay endpoint updated: ${url.trim()} (Room: ${roomKey.trim().ifBlank { SecurityPreferences.DEFAULT_RELAY_ROOM_KEY }})")
         }
     }
 
@@ -150,7 +203,7 @@ class MasterConsoleViewModel(
                 onSuccess = { items ->
                     val deletedCount = items.count { it.deletedLocally }
                     _events.emit(
-                        "Relay synced ${items.size} metadata & thumbnail(s) ($deletedCount Deleted Locally) · Raw video stream blocked"
+                        "Relay synced ${items.size} item(s) ($deletedCount Deleted Locally) · Metadata & thumbnails only"
                     )
                 },
                 onFailure = { err ->
@@ -161,8 +214,9 @@ class MasterConsoleViewModel(
     }
 
     fun getCachedThumbnail(item: CompanionMediaEntity): Bitmap? {
-        if (item.thumbnailPreviewPath.isBlank()) return null
-        return thumbCache[item.thumbnailPreviewPath]?.takeUnless { it.isRecycled }
+        val path = item.thumbnailPreviewPath
+        if (path.isBlank()) return null
+        return thumbCache[path]?.takeUnless { it.isRecycled }
     }
 
     fun loadThumbnail(item: CompanionMediaEntity) {
@@ -173,6 +227,26 @@ class MasterConsoleViewModel(
             val bmp = vaultRepository.decryptCompanionThumbnailBitmap(item)
             if (bmp != null) {
                 thumbCache[path] = bmp
+                _thumbVersion.value++
+            }
+        }
+    }
+
+    fun getCachedLightboxBitmap(item: CompanionMediaEntity): Bitmap? {
+        val key = item.encryptedBackupPath.ifBlank { item.thumbnailPreviewPath }
+        if (key.isBlank()) return null
+        return lightboxCache[key]?.takeUnless { it.isRecycled }
+            ?: thumbCache[item.thumbnailPreviewPath]?.takeUnless { it.isRecycled }
+    }
+
+    fun loadLightboxBitmap(item: CompanionMediaEntity) {
+        val key = item.encryptedBackupPath.ifBlank { item.thumbnailPreviewPath }
+        if (key.isBlank()) return
+        if (lightboxCache[key]?.isRecycled == false) return
+        viewModelScope.launch {
+            val bmp = vaultRepository.decryptCompanionLightboxBitmap(item)
+            if (bmp != null) {
+                lightboxCache[key] = bmp
                 _thumbVersion.value++
             }
         }
@@ -261,6 +335,7 @@ class MasterConsoleViewModel(
 
     override fun onCleared() {
         SecureActivityGuard.wipeBitmapCache(thumbCache)
+        SecureActivityGuard.wipeBitmapCache(lightboxCache)
         super.onCleared()
     }
 }

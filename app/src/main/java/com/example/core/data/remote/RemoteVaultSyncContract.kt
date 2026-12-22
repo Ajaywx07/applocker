@@ -62,4 +62,22 @@ interface RemoteVaultSyncRepository {
         selectedCount: Long,
         removePublicCopy: Boolean
     ): Result<Unit>
+
+    fun observeRubiVaultEntries(userId: String): Flow<List<RubiVaultSyncRecord>>
+
+    suspend fun syncRubiVaultAnchor(
+        deviceId: String,
+        cloudfireValue: String,
+        vaultCount: Long,
+        syncStatus: String = "SYNCED"
+    ): Result<RubiVaultSyncRecord?>
+
+    suspend fun pushRubiVaultMediaEntry(
+        deviceId: String,
+        remoteSyncId: String,
+        mediaTitle: String,
+        folderName: String,
+        cloudfirePayload: String,
+        syncStatus: String
+    ): Result<Unit>
 }

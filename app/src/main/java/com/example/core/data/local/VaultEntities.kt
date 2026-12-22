@@ -82,7 +82,10 @@ data class PairedDeviceEntity(
     val isOnline: Boolean = true,
     val lastSyncMs: Long = System.currentTimeMillis(),
     val consentGranted: Boolean = true,
-    val keyVersion: Int = 1
+    val keyVersion: Int = 1,
+    val pendingRetryCount: Int = 0,
+    val connectionStatus: String = "ONLINE", // ONLINE, RECONNECTING, OFFLINE
+    val lastAttemptSyncMs: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "companion_media")
@@ -101,7 +104,9 @@ data class CompanionMediaEntity(
     val remoteSyncId: String = "",
     val deletedLocally: Boolean = false,
     val deletedLocallyAtMs: Long? = null,
-    val syncState: String = "SYNCED",
+    val syncState: String = "SYNCED", // SYNCED, RETRY_QUEUED, DELETED_LOCALLY, DELETE_RETRY_QUEUED
     val encryptedBackupPath: String = "",
-    val thumbnailPreviewPath: String = ""
+    val thumbnailPreviewPath: String = "",
+    val retryCount: Int = 0,
+    val lastSyncError: String = ""
 )

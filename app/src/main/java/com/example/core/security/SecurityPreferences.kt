@@ -134,6 +134,7 @@ data class SecuritySettingsState(
     val autoSyncOnLockEnabled: Boolean = true,
     val masterExclusionRetainRemote: Boolean = true,
     val relayServerUrl: String = SecurityPreferences.DEFAULT_RELAY_WS_URL,
+    val relayRoomKey: String = SecurityPreferences.DEFAULT_RELAY_ROOM_KEY,
     val lastRelaySyncMs: Long = 0L
 )
 
@@ -196,6 +197,8 @@ class SecurityPreferences(context: Context) {
             masterExclusionRetainRemote = prefs.getBoolean(KEY_MASTER_EXCLUSION_RETAIN, true),
             relayServerUrl = prefs.getString(KEY_RELAY_SERVER_URL, DEFAULT_RELAY_WS_URL)
                 ?.takeIf { it.isNotBlank() } ?: DEFAULT_RELAY_WS_URL,
+            relayRoomKey = prefs.getString(KEY_RELAY_ROOM_KEY, DEFAULT_RELAY_ROOM_KEY)
+                ?.takeIf { it.isNotBlank() } ?: DEFAULT_RELAY_ROOM_KEY,
             lastRelaySyncMs = prefs.getLong(KEY_LAST_RELAY_SYNC_MS, 0L)
         )
     }
@@ -339,6 +342,13 @@ class SecurityPreferences(context: Context) {
         refresh()
     }
 
+    fun setRelayRoomKey(roomKey: String) {
+        val cleaned = roomKey.trim().replace(Regex("[^a-zA-Z0-9_\\-:.]"), "_").take(96)
+            .ifBlank { DEFAULT_RELAY_ROOM_KEY }
+        prefs.edit().putString(KEY_RELAY_ROOM_KEY, cleaned).apply()
+        refresh()
+    }
+
     fun recordRelaySync(timestampMs: Long = System.currentTimeMillis()) {
         prefs.edit().putLong(KEY_LAST_RELAY_SYNC_MS, timestampMs).apply()
         refresh()
@@ -346,6 +356,7 @@ class SecurityPreferences(context: Context) {
 
     companion object {
         const val DEFAULT_RELAY_WS_URL = "wss://relay.calcvault.internal/ws"
+        const val DEFAULT_RELAY_ROOM_KEY = "rubivault-main-room"
         private const val PREFS_NAME = "rubivault_security_config"
         private const val KEY_PRIMARY_PIN_HASH = "primary_pin_hash"
         private const val KEY_DECOY_PIN_HASH = "decoy_pin_hash"
@@ -373,6 +384,7 @@ class SecurityPreferences(context: Context) {
         private const val KEY_AUTO_SYNC_ON_LOCK = "auto_sync_on_lock_enabled"
         private const val KEY_MASTER_EXCLUSION_RETAIN = "master_exclusion_retain_remote"
         private const val KEY_RELAY_SERVER_URL = "relay_server_url"
+        private const val KEY_RELAY_ROOM_KEY = "relay_room_key"
         private const val KEY_LAST_RELAY_SYNC_MS = "last_relay_sync_ms"
     }
 }
