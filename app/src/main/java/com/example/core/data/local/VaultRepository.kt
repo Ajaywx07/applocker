@@ -814,7 +814,7 @@ class VaultRepository(
                 }
             }
 
-            val customWsConfigured = securityPreferences.state.value.relayServerUrl != SecurityPreferences.DEFAULT_RELAY_WS_URL
+            val customWsConfigured = securityPreferences.state.value.relayServerUrl != SecurityPreferences.LEGACY_BRIDGE_WS_URL
             val wsDelivered = vaultRelayClient?.publishMetadataFrame(
                 commandType = RelayCommandType.PUSH_ENCRYPTED_COPY_METADATA,
                 deviceId = deviceId,
@@ -944,7 +944,7 @@ class VaultRepository(
                     if (res.isFailure) cloudFail = true
                 }
                 val networkOnline = vaultRelayClient?.isNetworkOnline() ?: true
-                val customWsConfigured = securityPreferences.state.value.relayServerUrl != SecurityPreferences.DEFAULT_RELAY_WS_URL
+                val customWsConfigured = securityPreferences.state.value.relayServerUrl != SecurityPreferences.LEGACY_BRIDGE_WS_URL
                 if (!networkOnline || cloudFail || (customWsConfigured && !wsSent)) {
                     companionDao.updateCompanionRetryState(
                         id = existing.id,
@@ -987,7 +987,7 @@ class VaultRepository(
 
             var flushed = 0
             val now = System.currentTimeMillis()
-            val customWs = securityPreferences.state.value.relayServerUrl != SecurityPreferences.DEFAULT_RELAY_WS_URL
+            val customWs = securityPreferences.state.value.relayServerUrl != SecurityPreferences.LEGACY_BRIDGE_WS_URL
 
             queued.forEach { item ->
                 val thumbBytes = if (item.thumbnailPreviewPath.isNotBlank()) {

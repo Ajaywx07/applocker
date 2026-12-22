@@ -411,7 +411,7 @@ fun MasterConsoleRoute(
                             roomKeyInput = SecurityPreferences.DEFAULT_RELAY_ROOM_KEY
                         }
                     ) {
-                        Text("Reset to Default Bridge")
+                        Text("Reset to rubivault.onrender.com")
                     }
                 }
             },

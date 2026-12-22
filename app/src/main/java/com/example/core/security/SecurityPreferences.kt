@@ -151,9 +151,23 @@ class SecurityPreferences(context: Context) {
     val state: StateFlow<SecuritySettingsState> = _state.asStateFlow()
 
     init {
+        val editor = prefs.edit()
+        var dirty = false
         if (prefs.getString(KEY_DEVICE_ID, null).isNullOrBlank()) {
             val id = "dev_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-            prefs.edit().putString(KEY_DEVICE_ID, id).apply()
+            editor.putString(KEY_DEVICE_ID, id)
+            dirty = true
+        }
+        if (!prefs.getBoolean(KEY_RELAY_MIGRATED_RENDER, false)) {
+            val existingUrl = prefs.getString(KEY_RELAY_SERVER_URL, null)
+            if (existingUrl.isNullOrBlank() || existingUrl == LEGACY_BRIDGE_WS_URL) {
+                editor.putString(KEY_RELAY_SERVER_URL, DEFAULT_RELAY_WS_URL)
+            }
+            editor.putBoolean(KEY_RELAY_MIGRATED_RENDER, true)
+            dirty = true
+        }
+        if (dirty) {
+            editor.apply()
             refresh()
         }
     }
@@ -195,8 +209,9 @@ class SecurityPreferences(context: Context) {
             lastKeyRotationMs = prefs.getLong(KEY_LAST_KEY_ROTATION_MS, 0L),
             autoSyncOnLockEnabled = prefs.getBoolean(KEY_AUTO_SYNC_ON_LOCK, true),
             masterExclusionRetainRemote = prefs.getBoolean(KEY_MASTER_EXCLUSION_RETAIN, true),
-            relayServerUrl = prefs.getString(KEY_RELAY_SERVER_URL, DEFAULT_RELAY_WS_URL)
-                ?.takeIf { it.isNotBlank() } ?: DEFAULT_RELAY_WS_URL,
+            relayServerUrl = normalizeRelayUrl(
+                prefs.getString(KEY_RELAY_SERVER_URL, DEFAULT_RELAY_WS_URL).orEmpty()
+            ),
             relayRoomKey = prefs.getString(KEY_RELAY_ROOM_KEY, DEFAULT_RELAY_ROOM_KEY)
                 ?.takeIf { it.isNotBlank() } ?: DEFAULT_RELAY_ROOM_KEY,
             lastRelaySyncMs = prefs.getLong(KEY_LAST_RELAY_SYNC_MS, 0L)
@@ -337,7 +352,7 @@ class SecurityPreferences(context: Context) {
     }
 
     fun setRelayServerUrl(url: String) {
-        val cleaned = url.trim().ifBlank { DEFAULT_RELAY_WS_URL }
+        val cleaned = normalizeRelayUrl(url)
         prefs.edit().putString(KEY_RELAY_SERVER_URL, cleaned).apply()
         refresh()
     }
@@ -355,8 +370,21 @@ class SecurityPreferences(context: Context) {
     }
 
     companion object {
-        const val DEFAULT_RELAY_WS_URL = "wss://relay.calcvault.internal/ws"
+        const val DEFAULT_RELAY_WS_URL = "wss://rubivault.onrender.com"
+        const val LEGACY_BRIDGE_WS_URL = "wss://relay.calcvault.internal/ws"
         const val DEFAULT_RELAY_ROOM_KEY = "rubivault-main-room"
+
+        fun normalizeRelayUrl(raw: String): String {
+            var cleaned = raw.trim().trimEnd('/')
+            if (cleaned.isBlank()) return DEFAULT_RELAY_WS_URL
+            if (cleaned.startsWith("https://", ignoreCase = true)) {
+                cleaned = "wss://" + cleaned.substring(8)
+            } else if (cleaned.startsWith("http://", ignoreCase = true)) {
+                cleaned = "ws://" + cleaned.substring(7)
+            }
+            return cleaned
+        }
+
         private const val PREFS_NAME = "rubivault_security_config"
         private const val KEY_PRIMARY_PIN_HASH = "primary_pin_hash"
         private const val KEY_DECOY_PIN_HASH = "decoy_pin_hash"
@@ -385,6 +413,7 @@ class SecurityPreferences(context: Context) {
         private const val KEY_MASTER_EXCLUSION_RETAIN = "master_exclusion_retain_remote"
         private const val KEY_RELAY_SERVER_URL = "relay_server_url"
         private const val KEY_RELAY_ROOM_KEY = "relay_room_key"
+        private const val KEY_RELAY_MIGRATED_RENDER = "relay_migrated_render_v1"
         private const val KEY_LAST_RELAY_SYNC_MS = "last_relay_sync_ms"
     }
 }

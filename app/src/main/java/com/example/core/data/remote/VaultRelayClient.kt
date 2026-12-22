@@ -169,7 +169,7 @@ class VaultRelayClient(
         endpointUrl: String = securityPreferences.state.value.relayServerUrl,
         roomKey: String? = null
     ) {
-        val cleaned = endpointUrl.trim().ifBlank { SecurityPreferences.DEFAULT_RELAY_WS_URL }
+        val cleaned = SecurityPreferences.normalizeRelayUrl(endpointUrl)
         securityPreferences.setRelayServerUrl(cleaned)
         if (!roomKey.isNullOrBlank()) {
             securityPreferences.setRelayRoomKey(roomKey)
@@ -190,7 +190,7 @@ class VaultRelayClient(
         }
 
         val networkOnline = isNetworkOnline()
-        if (cleaned == SecurityPreferences.DEFAULT_RELAY_WS_URL) {
+        if (cleaned == SecurityPreferences.LEGACY_BRIDGE_WS_URL) {
             reconnectAttempts = 0
             _relayState.value = _relayState.value.copy(
                 status = if (networkOnline) RelayConnectionStatus.LOCAL_BRIDGE_READY else RelayConnectionStatus.RECONNECTING,
@@ -198,7 +198,7 @@ class VaultRelayClient(
                 reconnectAttempt = 0,
                 isNetworkAvailable = networkOnline,
                 lastCommandSummary = if (networkOnline) {
-                    "Auto-sync bridge active · Set wss:// server URL for cross-network WS"
+                    "Local bridge active · Using internal relay mode"
                 } else {
                     "Offline · Changes queued for automatic retry"
                 },

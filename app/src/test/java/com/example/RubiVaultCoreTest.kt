@@ -169,6 +169,7 @@ class RubiVaultCoreTest {
             )
 
             // Default Master Exclusion Flag is ON -> local delete marks Deleted Locally without erasing record
+            container.securityPreferences.setRelayServerUrl(SecurityPreferences.LEGACY_BRIDGE_WS_URL)
             container.securityPreferences.setMasterExclusionRetainRemote(true)
             val retainResult = container.vaultRepository.applyLocalDeletionTracking(syncId, 999999L)
             assertTrue(retainResult.isSuccess)
@@ -282,6 +283,7 @@ class RubiVaultCoreTest {
             )
 
             // Flushing when online resolves pending retry item and clears pendingRetryCount
+            container.securityPreferences.setRelayServerUrl(SecurityPreferences.LEGACY_BRIDGE_WS_URL)
             val flushRes = container.vaultRepository.flushOfflineRetryQueue()
             assertTrue(flushRes.isSuccess)
             assertTrue(flushRes.getOrThrow() >= 1)
@@ -413,6 +415,19 @@ class RubiVaultCoreTest {
             assertTrue(item!!.deletedLocally)
             assertEquals("DELETED_LOCALLY", item.syncState)
         }
+
+    @Test
+    fun `permanent render relay url defaults to wss and normalizes https`() {
+        assertEquals("wss://rubivault.onrender.com", SecurityPreferences.DEFAULT_RELAY_WS_URL)
+        assertEquals(
+            "wss://rubivault.onrender.com",
+            SecurityPreferences.normalizeRelayUrl("https://rubivault.onrender.com/")
+        )
+        assertEquals(
+            "wss://rubivault.onrender.com",
+            SecurityPreferences.normalizeRelayUrl("  ")
+        )
+    }
 }
 
 
