@@ -71,6 +71,9 @@ class VaultRepository(
     private val _originalPhotoStatus = MutableStateFlow<Map<String, String>>(emptyMap())
     val originalPhotoStatus: StateFlow<Map<String, String>> = _originalPhotoStatus.asStateFlow()
 
+    @androidx.annotation.VisibleForTesting
+    internal var originalBackupWriter: ((deviceId: String, plainBytes: ByteArray) -> File)? = null
+
     fun observeCalcHistory(): Flow<List<CalcHistoryEntity>> =
         databaseSwitcher.calcHistoryDatabase.calcHistoryDao().observeHistory()
 
@@ -1666,11 +1669,21 @@ class VaultRepository(
         }
 
         val existing = companionDao.findCompanionBySyncId(deviceId, remoteSyncId)
-        val storedFile = cryptoVaultManager.encryptAndStore(
-            namespace = masterBackupNamespace(deviceId),
-            plainBytes = fullBytes,
-            keyVersion = securityPreferences.state.value.keyVersion
-        )
+        val storedFile = runCatching {
+            originalBackupWriter?.invoke(deviceId, fullBytes) ?: cryptoVaultManager.encryptAndStore(
+                namespace = masterBackupNamespace(deviceId),
+                plainBytes = fullBytes,
+                keyVersion = securityPreferences.state.value.keyVersion
+            )
+        }.getOrElse { err ->
+            fullBytes.fill(0)
+            updateOriginalStatus(
+                deviceId,
+                remoteSyncId,
+                "UNAVAILABLE:${err.localizedMessage ?: "Unable to store original photo"}"
+            )
+            return
+        }
         if (existing != null &&
             existing.encryptedBackupPath.isNotBlank() &&
             existing.encryptedBackupPath != storedFile.absolutePath

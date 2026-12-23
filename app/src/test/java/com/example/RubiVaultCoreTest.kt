@@ -622,39 +622,53 @@ class RubiVaultCoreTest {
                 )
             )
 
-            val part1B64 = android.util.Base64.encodeToString(byteArrayOf(10, 20, 30), android.util.Base64.NO_WRAP)
-            val part2B64 = android.util.Base64.encodeToString(byteArrayOf(40, 50, 60), android.util.Base64.NO_WRAP)
+            val capturedBytes = mutableListOf<ByteArray>()
+            val testBackupFile = java.io.File(context.cacheDir, "test_orig_backup.bin")
+            container.vaultRepository.originalBackupWriter = { _, plainBytes ->
+                capturedBytes += plainBytes.copyOf()
+                testBackupFile.writeBytes(plainBytes)
+                testBackupFile
+            }
+            try {
+                val part1B64 = android.util.Base64.encodeToString(byteArrayOf(10, 20, 30), android.util.Base64.NO_WRAP)
+                val part2B64 = android.util.Base64.encodeToString(byteArrayOf(40, 50, 60), android.util.Base64.NO_WRAP)
 
-            container.vaultRepository.ingestRelayFrame(
-                org.json.JSONObject()
-                    .put("type", "ORIGINAL_PHOTO_CHUNK")
-                    .put("deviceId", peerId)
-                    .put("remoteSyncId", syncId)
-                    .put("transferId", "tx_1")
-                    .put("chunkIndex", 0)
-                    .put("totalChunks", 2)
-                    .put("chunkBase64", part1B64)
-                    .put("isVideo", false)
-                    .toString()
-            )
-            container.vaultRepository.ingestRelayFrame(
-                org.json.JSONObject()
-                    .put("type", "ORIGINAL_PHOTO_CHUNK")
-                    .put("deviceId", peerId)
-                    .put("remoteSyncId", syncId)
-                    .put("transferId", "tx_1")
-                    .put("chunkIndex", 1)
-                    .put("totalChunks", 2)
-                    .put("chunkBase64", part2B64)
-                    .put("isVideo", false)
-                    .toString()
-            )
+                container.vaultRepository.ingestRelayFrame(
+                    org.json.JSONObject()
+                        .put("type", "ORIGINAL_PHOTO_CHUNK")
+                        .put("deviceId", peerId)
+                        .put("remoteSyncId", syncId)
+                        .put("transferId", "tx_1")
+                        .put("chunkIndex", 0)
+                        .put("totalChunks", 2)
+                        .put("chunkBase64", part1B64)
+                        .put("isVideo", false)
+                        .toString()
+                )
+                container.vaultRepository.ingestRelayFrame(
+                    org.json.JSONObject()
+                        .put("type", "ORIGINAL_PHOTO_CHUNK")
+                        .put("deviceId", peerId)
+                        .put("remoteSyncId", syncId)
+                        .put("transferId", "tx_1")
+                        .put("chunkIndex", 1)
+                        .put("totalChunks", 2)
+                        .put("chunkBase64", part2B64)
+                        .put("isVideo", false)
+                        .toString()
+                )
 
-            val updated = dao.findCompanionBySyncId(peerId, syncId)
-            assertTrue(updated != null)
-            assertTrue(updated!!.encryptedBackupPath.isNotBlank())
-            assertTrue(java.io.File(updated.encryptedBackupPath).exists())
-            assertEquals("READY", container.vaultRepository.originalPhotoStatus.value["$peerId::$syncId"])
+                assertEquals(1, capturedBytes.size)
+                org.junit.Assert.assertArrayEquals(byteArrayOf(10, 20, 30, 40, 50, 60), capturedBytes.first())
+                val updated = dao.findCompanionBySyncId(peerId, syncId)
+                assertTrue(updated != null)
+                assertEquals(testBackupFile.absolutePath, updated!!.encryptedBackupPath)
+                assertTrue(testBackupFile.exists())
+                assertEquals("READY", container.vaultRepository.originalPhotoStatus.value["$peerId::$syncId"])
+            } finally {
+                container.vaultRepository.originalBackupWriter = null
+                testBackupFile.delete()
+            }
         }
 }
 
