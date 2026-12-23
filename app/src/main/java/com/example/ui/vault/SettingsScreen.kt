@@ -2,6 +2,7 @@ package com.example.ui.vault
 
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import com.example.BuildConfig
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -620,6 +621,8 @@ fun SettingsHubScreen(
                 item {
                     SectionCard(title = "Diagnostics & OS Compatibility", icon = Icons.Default.Info) {
                         val infoLines = listOf(
+                            "App Version" to "v${BuildConfig.VERSION_NAME} (Code ${BuildConfig.VERSION_CODE})",
+                            "Package ID" to BuildConfig.APPLICATION_ID,
                             "OS / API" to "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
                             "Media Access" to "Zero-permission Photo Picker & Scoped Storage",
                             "Cipher" to "Android Keystore AES-256-GCM (v${state.keyVersion})",

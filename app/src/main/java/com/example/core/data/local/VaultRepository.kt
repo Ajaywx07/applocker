@@ -11,6 +11,7 @@ import com.example.R
 import com.example.core.data.remote.FirestoreMasterVaultRepository
 import com.example.core.data.remote.RelayCommandType
 import com.example.core.data.remote.RelayMediaMetadata
+import com.example.core.data.remote.RelayTransferPolicy
 import com.example.core.data.remote.VaultRelayClient
 import com.example.core.security.BackupEntry
 import com.example.core.security.CryptoVaultManager
@@ -21,7 +22,12 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -50,6 +56,20 @@ class VaultRepository(
     private val securityPreferences: SecurityPreferences,
     private val vaultRelayClient: VaultRelayClient? = null
 ) {
+
+    private class PendingOriginalAssembly(
+        val deviceId: String,
+        val remoteSyncId: String,
+        val totalChunks: Int,
+        val chunks: Array<ByteArray?>,
+        var receivedCount: Int = 0,
+        val createdAtMs: Long = System.currentTimeMillis()
+    )
+
+    private val originalChunkMutex = Mutex()
+    private val pendingOriginalAssemblies = mutableMapOf<String, PendingOriginalAssembly>()
+    private val _originalPhotoStatus = MutableStateFlow<Map<String, String>>(emptyMap())
+    val originalPhotoStatus: StateFlow<Map<String, String>> = _originalPhotoStatus.asStateFlow()
 
     fun observeCalcHistory(): Flow<List<CalcHistoryEntity>> =
         databaseSwitcher.calcHistoryDatabase.calcHistoryDao().observeHistory()
@@ -808,6 +828,19 @@ class VaultRepository(
                 deletedLocally = false
             )?.getOrDefault(false) ?: false
 
+            if (!media.isVideo && wsDelivered) {
+                runCatching {
+                    pushOriginalPhotoViaRelay(
+                        deviceId = deviceId,
+                        remoteSyncId = media.remoteSyncId,
+                        title = media.title,
+                        mimeType = media.mimeType,
+                        preferredBackupPath = backupPath,
+                        fallbackPrimaryPath = media.encryptedFilePath
+                    )
+                }
+            }
+
             val needsRetryQueue = !networkOnline || !firestoreOk || (customWsConfigured && !wsDelivered)
             val nextSyncState = if (needsRetryQueue) "RETRY_QUEUED" else "SYNCED"
             val now = System.currentTimeMillis()
@@ -1038,6 +1071,18 @@ class VaultRepository(
                 }
 
                 if (cloudOk && (!customWs || wsSent)) {
+                    if (!isDeleteOp && !item.isVideo && wsSent) {
+                        runCatching {
+                            pushOriginalPhotoViaRelay(
+                                deviceId = item.deviceId,
+                                remoteSyncId = item.remoteSyncId.ifBlank { "comp_${item.id}" },
+                                title = item.title,
+                                mimeType = item.mimeType,
+                                preferredBackupPath = item.encryptedBackupPath,
+                                fallbackPrimaryPath = ""
+                            )
+                        }
+                    }
                     val resolvedState = if (item.deletedLocally) "DELETED_LOCALLY" else "SYNCED"
                     companionDao.updateCompanionRetryState(item.id, resolvedState, 0, "", now)
                     flushed++
@@ -1264,6 +1309,41 @@ class VaultRepository(
                     upsertRelayItemJson(companionDao, deviceId, json)
                     refreshDeviceTelemetry(deviceId)
                 }
+
+                "REQUEST_ORIGINAL_PHOTO" -> {
+                    if (json.optBoolean("isVideo", false)) return@runCatching
+                    val targetDeviceId = json.optString("targetDeviceId", "")
+                    val remoteSyncId = json.optString("remoteSyncId", "")
+                    if (targetDeviceId == currentDeviceId() && remoteSyncId.isNotBlank()) {
+                        fulfillOriginalPhotoRequest(targetDeviceId, remoteSyncId)
+                    }
+                }
+
+                "ORIGINAL_PHOTO_CHUNK", RelayCommandType.PUSH_ORIGINAL_PHOTO_CHUNK.name -> {
+                    if (json.optBoolean("isVideo", false)) return@runCatching
+                    ingestOriginalPhotoChunk(companionDao, json)
+                }
+
+                "ORIGINAL_PHOTO_READY" -> {
+                    val deviceId = json.optString("deviceId", "")
+                    val remoteSyncId = json.optString("remoteSyncId", "")
+                    if (deviceId.isNotBlank() && remoteSyncId.isNotBlank()) {
+                        val key = "$deviceId::$remoteSyncId"
+                        val prev = _originalPhotoStatus.value[key]
+                        if (prev == "FETCHING" || prev?.startsWith("UNAVAILABLE") == true) {
+                            requestOriginalPhotoViaRelay(deviceId, remoteSyncId)
+                        }
+                    }
+                }
+
+                "ORIGINAL_PHOTO_UNAVAILABLE" -> {
+                    val deviceId = json.optString("deviceId", "")
+                    val remoteSyncId = json.optString("remoteSyncId", "")
+                    val reason = json.optString("reason", "Source device offline")
+                    if (deviceId.isNotBlank() && remoteSyncId.isNotBlank()) {
+                        updateOriginalStatus(deviceId, remoteSyncId, "UNAVAILABLE:$reason")
+                    }
+                }
             }
             Unit
         }
@@ -1446,7 +1526,7 @@ class VaultRepository(
             }.getOrNull()
         }
 
-    suspend fun decryptCompanionLightboxBitmap(item: CompanionMediaEntity, maxDim: Int = 1800): Bitmap? =
+    suspend fun decryptCompanionLightboxBitmap(item: CompanionMediaEntity, maxDim: Int = 3072): Bitmap? =
         withContext(Dispatchers.IO) {
             if (item.encryptedBackupPath.isNotBlank() && File(item.encryptedBackupPath).exists()) {
                 val hiRes = runCatching {
@@ -1461,6 +1541,156 @@ class VaultRepository(
             }
             decryptCompanionThumbnailBitmap(item)
         }
+
+    suspend fun requestOriginalPhotoViaRelay(deviceId: String, remoteSyncId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (deviceId.isBlank() || remoteSyncId.isBlank()) return@withContext false
+            val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val existing = companionDao.findCompanionBySyncId(deviceId, remoteSyncId)
+            if (existing?.isVideo == true) return@withContext false
+            if (existing?.encryptedBackupPath?.isNotBlank() == true && File(existing.encryptedBackupPath).exists()) {
+                updateOriginalStatus(deviceId, remoteSyncId, "READY")
+                return@withContext true
+            }
+            val relay = vaultRelayClient
+            val url = securityPreferences.state.value.relayServerUrl
+            if (relay == null || url == SecurityPreferences.LEGACY_BRIDGE_WS_URL) {
+                updateOriginalStatus(deviceId, remoteSyncId, "UNAVAILABLE:WebSocket relay not configured")
+                return@withContext false
+            }
+            updateOriginalStatus(deviceId, remoteSyncId, "FETCHING")
+            val sent = relay.requestOriginalPhoto(deviceId, remoteSyncId)
+            if (!sent) {
+                updateOriginalStatus(deviceId, remoteSyncId, "UNAVAILABLE:WebSocket disconnected · Retry when online")
+            }
+            sent
+        }
+
+    private suspend fun fulfillOriginalPhotoRequest(deviceId: String, remoteSyncId: String) {
+        val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+        val companionItem = companionDao.findCompanionBySyncId(deviceId, remoteSyncId)
+        val primaryItem = databaseSwitcher.getDatabase(VaultMode.PRIMARY).vaultDao().findMediaBySyncId(remoteSyncId)
+        val isVideo = companionItem?.isVideo ?: primaryItem?.isVideo ?: false
+        if (isVideo) return
+        val title = companionItem?.title ?: primaryItem?.title ?: "Original_Photo.jpg"
+        val mime = companionItem?.mimeType ?: primaryItem?.mimeType ?: "image/jpeg"
+        pushOriginalPhotoViaRelay(
+            deviceId = deviceId,
+            remoteSyncId = remoteSyncId,
+            title = title,
+            mimeType = mime,
+            preferredBackupPath = companionItem?.encryptedBackupPath.orEmpty(),
+            fallbackPrimaryPath = primaryItem?.encryptedFilePath.orEmpty()
+        )
+    }
+
+    private fun pushOriginalPhotoViaRelay(
+        deviceId: String,
+        remoteSyncId: String,
+        title: String,
+        mimeType: String,
+        preferredBackupPath: String,
+        fallbackPrimaryPath: String
+    ): Boolean {
+        val relay = vaultRelayClient ?: return false
+        val plainBytes = when {
+            preferredBackupPath.isNotBlank() && File(preferredBackupPath).exists() ->
+                runCatching { cryptoVaultManager.decryptBytes(preferredBackupPath, masterBackupNamespace(deviceId)) }.getOrNull()
+            fallbackPrimaryPath.isNotBlank() && File(fallbackPrimaryPath).exists() ->
+                runCatching { cryptoVaultManager.decryptBytes(fallbackPrimaryPath, VaultMode.PRIMARY.namespace) }.getOrNull()
+            else -> null
+        } ?: return false
+
+        return try {
+            if (plainBytes.size > RelayTransferPolicy.MAX_ORIGINAL_PHOTO_BYTES) {
+                false
+            } else {
+                relay.publishOriginalPhoto(
+                    deviceId = deviceId,
+                    remoteSyncId = remoteSyncId,
+                    title = title,
+                    mimeType = mimeType,
+                    rawPhotoBytes = plainBytes
+                ).getOrDefault(false)
+            }
+        } finally {
+            plainBytes.fill(0)
+        }
+    }
+
+    private suspend fun ingestOriginalPhotoChunk(companionDao: CalcHistoryDao, json: JSONObject) {
+        val deviceId = json.optString("deviceId", "").ifBlank { return }
+        val remoteSyncId = json.optString("remoteSyncId", "").ifBlank { return }
+        val transferId = json.optString("transferId", "default")
+        val chunkIndex = json.optInt("chunkIndex", -1)
+        val totalChunks = json.optInt("totalChunks", 0)
+        val chunkB64 = json.optString("chunkBase64", "")
+        if (chunkIndex !in 0 until totalChunks || totalChunks !in 1..160 || chunkB64.isBlank()) return
+        val chunkBytes = runCatching { Base64.decode(chunkB64, Base64.DEFAULT) }.getOrNull() ?: return
+        if (chunkBytes.isEmpty() || chunkBytes.size > RelayTransferPolicy.MAX_PHOTO_CHUNK_BYTES) return
+
+        var completedChunks: Array<ByteArray?>? = null
+        val transferKey = "$deviceId::$remoteSyncId::$transferId"
+        originalChunkMutex.withLock {
+            val cutoff = System.currentTimeMillis() - 60_000L
+            pendingOriginalAssemblies.entries.removeAll { it.value.createdAtMs < cutoff }
+
+            val assembly = pendingOriginalAssemblies.getOrPut(transferKey) {
+                PendingOriginalAssembly(
+                    deviceId = deviceId,
+                    remoteSyncId = remoteSyncId,
+                    totalChunks = totalChunks,
+                    chunks = arrayOfNulls(totalChunks)
+                )
+            }
+            if (assembly.totalChunks == totalChunks && assembly.chunks[chunkIndex] == null) {
+                assembly.chunks[chunkIndex] = chunkBytes
+                assembly.receivedCount += 1
+            }
+            if (assembly.receivedCount == assembly.totalChunks) {
+                pendingOriginalAssemblies.remove(transferKey)
+                completedChunks = assembly.chunks
+            }
+        }
+
+        val chunksToAssemble = completedChunks ?: return
+        val totalSize = chunksToAssemble.sumOf { it?.size ?: 0 }
+        if (totalSize <= 0 || totalSize > RelayTransferPolicy.MAX_ORIGINAL_PHOTO_BYTES) return
+        val fullBytes = ByteArray(totalSize)
+        var offset = 0
+        for (part in chunksToAssemble) {
+            if (part == null) return
+            System.arraycopy(part, 0, fullBytes, offset, part.size)
+            offset += part.size
+            part.fill(0)
+        }
+
+        val existing = companionDao.findCompanionBySyncId(deviceId, remoteSyncId)
+        val storedFile = cryptoVaultManager.encryptAndStore(
+            namespace = masterBackupNamespace(deviceId),
+            plainBytes = fullBytes,
+            keyVersion = securityPreferences.state.value.keyVersion
+        )
+        if (existing != null &&
+            existing.encryptedBackupPath.isNotBlank() &&
+            existing.encryptedBackupPath != storedFile.absolutePath
+        ) {
+            cryptoVaultManager.secureDelete(existing.encryptedBackupPath)
+        }
+        companionDao.updateCompanionBackupPath(
+            deviceId = deviceId,
+            remoteSyncId = remoteSyncId,
+            encryptedBackupPath = storedFile.absolutePath,
+            now = System.currentTimeMillis()
+        )
+        updateOriginalStatus(deviceId, remoteSyncId, "READY")
+    }
+
+    private fun updateOriginalStatus(deviceId: String, remoteSyncId: String, status: String) {
+        _originalPhotoStatus.value = _originalPhotoStatus.value.toMutableMap().apply {
+            put("$deviceId::$remoteSyncId", status)
+        }
+    }
 
     suspend fun fetchMetadataViaRelay(deviceId: String): Result<List<RelayMediaMetadata>> {
         val relay = vaultRelayClient ?: return Result.failure(IllegalStateException("Relay client unavailable"))

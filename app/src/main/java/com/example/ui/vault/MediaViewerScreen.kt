@@ -5,8 +5,12 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,9 +26,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.NavigateBefore
+import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -49,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,7 +65,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,6 +76,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.data.local.VaultMediaEntity
 import com.example.core.security.InMemoryMediaDataSource
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,16 +90,24 @@ fun MediaViewerScreen(
     val activeItems by viewModel.activeMedia.collectAsStateWithLifecycle()
     val trashedItems by viewModel.trashedMedia.collectAsStateWithLifecycle()
     val category by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val folderFilter by viewModel.selectedFolderFilter.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val cacheVersion by viewModel.bitmapCacheVersion.collectAsStateWithLifecycle()
 
-    val mediaList = remember(activeItems, trashedItems, category) {
-        when (category) {
+    val mediaList = remember(activeItems, trashedItems, category, folderFilter, searchQuery) {
+        val base = when (category) {
             VaultCategory.TRASH -> trashedItems.filter { !it.isDocumentFile }
             VaultCategory.VIDEOS -> activeItems.filter { it.isVideo }
             VaultCategory.ALL_PHOTOS -> activeItems.filter { it.isImageFile }
+            VaultCategory.FOLDERS -> activeItems
+                .filter { !it.isDocumentFile }
+                .filter { folderFilter == null || it.album == folderFilter }
             else -> activeItems.filter { !it.isDocumentFile }
         }
+        val q = searchQuery.trim()
+        if (q.isEmpty()) base
+        else base.filter { it.title.contains(q, ignoreCase = true) || it.album.contains(q, ignoreCase = true) }
     }
 
     if (mediaList.isEmpty()) {
@@ -97,7 +117,9 @@ fun MediaViewerScreen(
 
     val startIdx = mediaList.indexOfFirst { it.id == initialItemId }.coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = startIdx, pageCount = { mediaList.size })
-    val currentItem = mediaList[pagerState.currentPage]
+    val safePage = pagerState.currentPage.coerceIn(0, mediaList.lastIndex)
+    val currentItem = mediaList[safePage]
+    val scope = rememberCoroutineScope()
 
     var confirmTrash by remember { mutableStateOf(false) }
     var showMoveFolder by remember { mutableStateOf(false) }
@@ -142,7 +164,10 @@ fun MediaViewerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(onClick = {
-                        viewModel.unlockAndRestoreToGallery(listOf(currentItem), onViewerClosed = true)
+                        viewModel.unlockAndRestoreToGallery(
+                            items = listOf(currentItem),
+                            onViewerClosed = mediaList.size <= 1
+                        )
                     }) {
                         Icon(Icons.Default.LockOpen, contentDescription = null, tint = Color.White)
                         Spacer(modifier = Modifier.width(6.dp))
@@ -160,24 +185,67 @@ fun MediaViewerScreen(
             }
         }
     ) { innerPadding ->
-        HorizontalPager(
-            state = pagerState,
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-        ) { page ->
-            val item = mediaList[page]
-            if (item.isVideo) {
-                InMemoryVideoPlayerPage(
-                    item = item,
-                    viewModel = viewModel
-                )
-            } else {
-                ZoomablePhotoPage(
-                    item = item,
-                    cacheVersion = cacheVersion,
-                    viewModel = viewModel
-                )
+                .testTag("vault_media_pager")
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                val item = mediaList[page]
+                if (item.isVideo) {
+                    InMemoryVideoPlayerPage(
+                        item = item,
+                        viewModel = viewModel
+                    )
+                } else {
+                    ZoomablePhotoPage(
+                        item = item,
+                        cacheVersion = cacheVersion,
+                        viewModel = viewModel
+                    )
+                }
+            }
+
+            if (safePage > 0) {
+                IconButton(
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(safePage - 1) }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 8.dp)
+                        .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                        .testTag("vault_viewer_prev")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.NavigateBefore,
+                        contentDescription = "Previous photo",
+                        tint = Color.White
+                    )
+                }
+            }
+
+            if (safePage < mediaList.lastIndex) {
+                IconButton(
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(safePage + 1) }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 8.dp)
+                        .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                        .testTag("vault_viewer_next")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.NavigateNext,
+                        contentDescription = "Next photo",
+                        tint = Color.White
+                    )
+                }
             }
         }
     }
@@ -190,7 +258,7 @@ fun MediaViewerScreen(
             confirmButton = {
                 Button(onClick = {
                     confirmTrash = false
-                    viewModel.moveToTrash(listOf(currentItem), closeViewerAfter = true)
+                    viewModel.moveToTrash(listOf(currentItem), closeViewerAfter = mediaList.size <= 1)
                 }) { Text("Move to Trash") }
             },
             dismissButton = {
@@ -198,7 +266,7 @@ fun MediaViewerScreen(
                     TextButton(onClick = { confirmTrash = false }) { Text("Cancel") }
                     TextButton(onClick = {
                         confirmTrash = false
-                        viewModel.deletePermanently(listOf(currentItem), closeViewerAfter = true)
+                        viewModel.deletePermanently(listOf(currentItem), closeViewerAfter = mediaList.size <= 1)
                     }) { Text("Shred Forever", color = Color(0xFFEF4444)) }
                 }
             }
@@ -224,10 +292,10 @@ private fun ZoomablePhotoPage(
     viewModel: VaultViewModel
 ) {
     LaunchedEffect(item.encryptedFilePath, cacheVersion) {
-        viewModel.loadDecryptedBitmap(item, maxDim = 1600)
+        viewModel.loadDecryptedBitmap(item, maxDim = 2400)
     }
     val bitmap = remember(item.encryptedFilePath, cacheVersion) {
-        viewModel.getCachedBitmap(item, maxDim = 1600)
+        viewModel.getCachedBitmap(item, maxDim = 2400)
     }
 
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
@@ -239,16 +307,40 @@ private fun ZoomablePhotoPage(
             .pointerInput(item.id) {
                 detectTapGestures(
                     onDoubleTap = {
-                        scale = if (scale > 1.1f) 1f else 2.2f
-                        if (scale == 1f) offset = Offset.Zero
+                        scale = if (scale > 1.15f) 1f else 2.2f
+                        if (scale <= 1.05f) offset = Offset.Zero
                     }
                 )
             }
             .pointerInput(item.id) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                    scale = nextScale
-                    offset = if (nextScale > 1f) offset + pan else Offset.Zero
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val canceled = event.changes.any { it.isConsumed }
+                        if (!canceled) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val pointerCount = event.changes.count { it.pressed }
+                            val isPinching = pointerCount > 1 || abs(zoomChange - 1f) > 0.01f
+                            val isZoomedIn = scale > 1.02f
+                            if (isPinching || isZoomedIn) {
+                                val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                                scale = nextScale
+                                offset = if (nextScale > 1.02f) {
+                                    Offset(
+                                        x = (offset.x + panChange.x).coerceIn(-1200f, 1200f),
+                                        y = (offset.y + panChange.y).coerceIn(-1200f, 1200f)
+                                    )
+                                } else {
+                                    Offset.Zero
+                                }
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center

@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+import java.io.File
+
 enum class MasterDeletionFilter(val label: String) {
     ALL("All Items"),
     ACTIVE_ONLY("On Device"),
@@ -70,6 +72,7 @@ class MasterConsoleViewModel(
 
     val securityState: StateFlow<SecuritySettingsState> = securityPreferences.state
     val relayState: StateFlow<RelayState> = vaultRelayClient.relayState
+    val originalPhotoStatus: StateFlow<Map<String, String>> = vaultRepository.originalPhotoStatus
 
     val devices: StateFlow<List<PairedDeviceEntity>> = vaultRepository.observePairedDevices()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
@@ -86,17 +89,10 @@ class MasterConsoleViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     init {
-        // Automatically fetch & flush retry queue on Master Console open — zero manual action needed
+        // Automatically fetch & flush retry queue on Master Console open — zero manual action needed.
+        // IncomingRemoteUpdate frames are handled globally once by AppContainer.startRealTimeSync().
         viewModelScope.launch {
             vaultRepository.syncAllLinkedDevicesNow()
-        }
-        viewModelScope.launch {
-            vaultRelayClient.signals.collect { signal ->
-                when (signal) {
-                    is RelaySyncSignal.Reconnected -> vaultRepository.syncAllLinkedDevicesNow()
-                    is RelaySyncSignal.IncomingRemoteUpdate -> vaultRepository.ingestRelayFrame(signal.rawPayload)
-                }
-            }
         }
     }
 
@@ -281,15 +277,32 @@ class MasterConsoleViewModel(
     }
 
     fun loadLightboxBitmap(item: CompanionMediaEntity) {
+        val hasLocalOriginal = item.encryptedBackupPath.isNotBlank() && File(item.encryptedBackupPath).exists()
         val key = item.encryptedBackupPath.ifBlank { item.thumbnailPreviewPath }
-        if (key.isBlank()) return
-        if (lightboxCache[key]?.isRecycled == false) return
-        viewModelScope.launch {
-            val bmp = vaultRepository.decryptCompanionLightboxBitmap(item)
-            if (bmp != null) {
-                lightboxCache[key] = bmp
-                _thumbVersion.value++
+        if (key.isNotBlank() && lightboxCache[key]?.isRecycled != false) {
+            viewModelScope.launch {
+                val bmp = vaultRepository.decryptCompanionLightboxBitmap(item)
+                if (bmp != null) {
+                    lightboxCache[key] = bmp
+                    _thumbVersion.value++
+                }
             }
+        }
+        if (!item.isVideo && !hasLocalOriginal && item.remoteSyncId.isNotBlank()) {
+            val statusKey = "${item.deviceId}::${item.remoteSyncId}"
+            val curStatus = originalPhotoStatus.value[statusKey]
+            if (curStatus != "FETCHING") {
+                viewModelScope.launch {
+                    vaultRepository.requestOriginalPhotoViaRelay(item.deviceId, item.remoteSyncId)
+                }
+            }
+        }
+    }
+
+    fun requestOriginalPhoto(item: CompanionMediaEntity) {
+        if (item.isVideo || item.remoteSyncId.isBlank()) return
+        viewModelScope.launch {
+            vaultRepository.requestOriginalPhotoViaRelay(item.deviceId, item.remoteSyncId)
         }
     }
 

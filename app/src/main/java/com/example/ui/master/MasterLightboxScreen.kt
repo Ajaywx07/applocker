@@ -5,8 +5,11 @@ import androidx.activity.compose.BackHandler
 import com.example.R
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,10 +33,12 @@ import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.NavigateBefore
 import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.BottomAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -69,6 +75,7 @@ import com.example.core.data.local.CompanionMediaEntity
 import com.example.core.data.local.PairedDeviceEntity
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Full-screen zoomable, pannable, and swipeable Master Vault lightbox viewer for any locked
@@ -81,8 +88,10 @@ fun MasterLightboxScreen(
     items: List<CompanionMediaEntity>,
     initialItemId: Long,
     thumbVersion: Int,
+    originalPhotoStatus: Map<String, String> = emptyMap(),
     loadLightboxBitmap: (CompanionMediaEntity) -> Unit,
     getCachedLightboxBitmap: (CompanionMediaEntity) -> Bitmap?,
+    onRequestOriginal: (CompanionMediaEntity) -> Unit = {},
     onClose: () -> Unit,
     onUnlock: (CompanionMediaEntity) -> Unit,
     onMove: (CompanionMediaEntity) -> Unit,
@@ -99,6 +108,9 @@ fun MasterLightboxScreen(
     val pagerState = rememberPagerState(initialPage = startIdx, pageCount = { items.size })
     val currentItem = items[pagerState.currentPage]
     val scope = rememberCoroutineScope()
+    val hasOriginalFile = !currentItem.isVideo && currentItem.encryptedBackupPath.isNotBlank() &&
+        java.io.File(currentItem.encryptedBackupPath).exists()
+    val fetchState = originalPhotoStatus["${currentItem.deviceId}::${currentItem.remoteSyncId}"].orEmpty()
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -133,6 +145,79 @@ fun MasterLightboxScreen(
                     }
                 },
                 actions = {
+                    if (!currentItem.isVideo) {
+                        when {
+                            hasOriginalFile -> {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFF14532D),
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.HighQuality,
+                                            contentDescription = null,
+                                            tint = Color(0xFFBBF7D0),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "Original HD",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFBBF7D0)
+                                        )
+                                    }
+                                }
+                            }
+                            fetchState == "FETCHING" -> {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color.White.copy(alpha = 0.16f),
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = "Loading HD...",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                TextButton(
+                                    onClick = { onRequestOriginal(currentItem) },
+                                    modifier = Modifier.testTag("master_lightbox_load_original")
+                                ) {
+                                    Icon(
+                                        Icons.Default.HighQuality,
+                                        contentDescription = "Load Original Photo",
+                                        tint = Color(0xFF93C5FD),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Load HD",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF93C5FD)
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (currentItem.deletedLocally) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -250,6 +335,26 @@ fun MasterLightboxScreen(
                     )
                 }
             }
+
+            val unavailableReason = fetchState.removePrefix("UNAVAILABLE:")
+            if (!currentItem.isVideo && !hasOriginalFile && fetchState.startsWith("UNAVAILABLE:") && unavailableReason.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color.Black.copy(alpha = 0.78f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 18.dp, start = 16.dp, end = 16.dp)
+                ) {
+                    Text(
+                        text = "Preview (256px) · $unavailableReason",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFDE68A),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -274,17 +379,34 @@ private fun ZoomableMasterItemPage(
                 )
             }
             .pointerInput(item.id) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                    scale = nextScale
-                    offset = if (nextScale > 1.02f) {
-                        Offset(
-                            x = (offset.x + pan.x).coerceIn(-1200f, 1200f),
-                            y = (offset.y + pan.y).coerceIn(-1200f, 1200f)
-                        )
-                    } else {
-                        Offset.Zero
-                    }
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val canceled = event.changes.any { it.isConsumed }
+                        if (!canceled) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val pointerCount = event.changes.count { it.pressed }
+                            val isPinching = pointerCount > 1 || abs(zoomChange - 1f) > 0.01f
+                            val isZoomedIn = scale > 1.02f
+                            if (isPinching || isZoomedIn) {
+                                val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                                scale = nextScale
+                                offset = if (nextScale > 1.02f) {
+                                    Offset(
+                                        x = (offset.x + panChange.x).coerceIn(-1200f, 1200f),
+                                        y = (offset.y + panChange.y).coerceIn(-1200f, 1200f)
+                                    )
+                                } else {
+                                    Offset.Zero
+                                }
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center

@@ -21,6 +21,9 @@ interface VaultDao {
     @Query("SELECT * FROM vault_media WHERE id = :id LIMIT 1")
     suspend fun getMediaById(id: Long): VaultMediaEntity?
 
+    @Query("SELECT * FROM vault_media WHERE remoteSyncId = :remoteSyncId LIMIT 1")
+    suspend fun findMediaBySyncId(remoteSyncId: String): VaultMediaEntity?
+
     @Query("SELECT COUNT(*) FROM vault_media")
     suspend fun countAllMedia(): Int
 
@@ -156,6 +159,17 @@ interface CalcHistoryDao {
 
     @Query("SELECT * FROM companion_media WHERE deviceId = :deviceId AND remoteSyncId = :remoteSyncId LIMIT 1")
     suspend fun findCompanionBySyncId(deviceId: String, remoteSyncId: String): CompanionMediaEntity?
+
+    @Query(
+        "UPDATE companion_media SET encryptedBackupPath = :encryptedBackupPath, updatedAtMs = :now " +
+            "WHERE deviceId = :deviceId AND remoteSyncId = :remoteSyncId"
+    )
+    suspend fun updateCompanionBackupPath(
+        deviceId: String,
+        remoteSyncId: String,
+        encryptedBackupPath: String,
+        now: Long
+    )
 
     @Query(
         "UPDATE companion_media SET deletedLocally = 1, deletedLocallyAtMs = :deletedAtMs, " +

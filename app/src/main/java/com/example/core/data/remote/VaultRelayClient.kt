@@ -43,6 +43,8 @@ enum class RelayConnectionStatus(val label: String) {
 enum class RelayCommandType {
     FETCH_METADATA_AND_THUMBS,
     PUSH_ENCRYPTED_COPY_METADATA,
+    PUSH_ORIGINAL_PHOTO_CHUNK,
+    REQUEST_ORIGINAL_PHOTO,
     MARK_DELETED_LOCALLY,
     REMOTE_LOCK_MEDIA,
     REMOTE_UNLOCK_MEDIA,
@@ -72,7 +74,7 @@ sealed interface RelaySyncSignal {
 data class RelayState(
     val status: RelayConnectionStatus = RelayConnectionStatus.LOCAL_BRIDGE_READY,
     val endpointUrl: String = SecurityPreferences.DEFAULT_RELAY_WS_URL,
-    val lastCommandSummary: String = "Auto-sync ready · Metadata & thumbnails only",
+    val lastCommandSummary: String = "Auto-sync ready · Metadata & thumbnails + HD photos",
     val lastMetadataCount: Int = 0,
     val lastTransferredBytes: Long = 0L,
     val lastUpdatedMs: Long = 0L,
@@ -83,13 +85,16 @@ data class RelayState(
 
 /**
  * Enforces the Master Mode relay transfer rule:
- * Only thumbnail previews (<= 64 KB) and file metadata are permitted across the relay;
- * raw video streaming is strictly rejected to preserve instant responsiveness and minimal
- * target CPU/bandwidth usage.
+ * - Raw video streaming is strictly rejected at all times.
+ * - Metadata sync & thumbnail frames stay capped at <= 64 KB.
+ * - Still photos (`isVideo == false`) may additionally transfer bounded chunks for Original HD viewing.
  */
 object RelayTransferPolicy {
     const val ALLOW_RAW_VIDEO_STREAMING = false
     const val MAX_THUMBNAIL_BYTES = 65_536
+    const val MAX_PHOTO_CHUNK_BYTES = 512 * 1024
+    const val ORIGINAL_CHUNK_RAW_BYTES = 192 * 1024
+    const val MAX_ORIGINAL_PHOTO_BYTES = 20 * 1024 * 1024
 
     fun validateCommandAndPayload(
         commandType: RelayCommandType,
@@ -101,6 +106,21 @@ object RelayTransferPolicy {
             return Result.failure(
                 SecurityException("Raw video streaming over relay is blocked. Metadata and thumbnail previews only.")
             )
+        }
+        if (commandType == RelayCommandType.PUSH_ORIGINAL_PHOTO_CHUNK ||
+            commandType == RelayCommandType.REQUEST_ORIGINAL_PHOTO
+        ) {
+            if (isVideo) {
+                return Result.failure(
+                    SecurityException("Original transfer over relay is restricted to still photos only (videos remain thumbnail-only).")
+                )
+            }
+            if (thumbnailBytesSize < 0 || thumbnailBytesSize > MAX_PHOTO_CHUNK_BYTES) {
+                return Result.failure(
+                    IllegalArgumentException("Relay photo chunk ($thumbnailBytesSize B) exceeds $MAX_PHOTO_CHUNK_BYTES B cap.")
+                )
+            }
+            return Result.success(Unit)
         }
         if (thumbnailBytesSize < 0 || thumbnailBytesSize > MAX_THUMBNAIL_BYTES) {
             return Result.failure(
@@ -116,7 +136,7 @@ object RelayTransferPolicy {
 
 /**
  * Real-time WebSocket relay client with exponential-backoff auto-reconnect,
- * Android ConnectivityManager network observer, and automatic metadata-only sync triggers.
+ * Android ConnectivityManager network observer, and automatic metadata + original photo sync triggers.
  */
 class VaultRelayClient(
     private val context: Context? = null,
@@ -143,7 +163,7 @@ class VaultRelayClient(
     )
     val relayState: StateFlow<RelayState> = _relayState.asStateFlow()
 
-    private val _signals = MutableSharedFlow<RelaySyncSignal>(extraBufferCapacity = 16)
+    private val _signals = MutableSharedFlow<RelaySyncSignal>(extraBufferCapacity = 256)
     val signals: SharedFlow<RelaySyncSignal> = _signals.asSharedFlow()
 
     fun startAutoSyncLifecycle() {
@@ -527,6 +547,96 @@ class VaultRelayClient(
         val frame = JSONObject().apply {
             put("type", "PURGE_STALE_DEVICES")
             put("roomKey", securityPreferences.state.value.relayRoomKey)
+            put("timestampMs", System.currentTimeMillis())
+        }.toString()
+        return activeWebSocket?.send(frame) == true
+    }
+
+    fun publishOriginalPhoto(
+        deviceId: String,
+        remoteSyncId: String,
+        title: String,
+        mimeType: String,
+        rawPhotoBytes: ByteArray
+    ): Result<Boolean> {
+        if (rawPhotoBytes.isEmpty()) return Result.success(false)
+        if (rawPhotoBytes.size > RelayTransferPolicy.MAX_ORIGINAL_PHOTO_BYTES) {
+            return Result.failure(
+                IllegalArgumentException("Photo exceeds ${RelayTransferPolicy.MAX_ORIGINAL_PHOTO_BYTES / (1024 * 1024)} MB relay cap.")
+            )
+        }
+        val socket = activeWebSocket ?: return Result.success(false)
+        val chunkSize = RelayTransferPolicy.ORIGINAL_CHUNK_RAW_BYTES
+        val totalChunks = ((rawPhotoBytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+        val transferId = "tx_${System.currentTimeMillis()}_${remoteSyncId.take(8)}"
+        val roomKey = securityPreferences.state.value.relayRoomKey
+
+        var allSent = true
+        for (chunkIndex in 0 until totalChunks) {
+            val start = chunkIndex * chunkSize
+            val end = minOf(rawPhotoBytes.size, start + chunkSize)
+            val slice = rawPhotoBytes.copyOfRange(start, end)
+            val check = RelayTransferPolicy.validateCommandAndPayload(
+                commandType = RelayCommandType.PUSH_ORIGINAL_PHOTO_CHUNK,
+                isVideo = false,
+                thumbnailBytesSize = slice.size,
+                requestsRawStream = false
+            )
+            if (check.isFailure) {
+                return Result.failure(check.exceptionOrNull()!!)
+            }
+            val frame = JSONObject().apply {
+                put("type", RelayCommandType.PUSH_ORIGINAL_PHOTO_CHUNK.name)
+                put("roomKey", roomKey)
+                put("deviceId", deviceId)
+                put("remoteSyncId", remoteSyncId)
+                put("transferId", transferId)
+                put("chunkIndex", chunkIndex)
+                put("totalChunks", totalChunks)
+                put("totalBytes", rawPhotoBytes.size)
+                put("mimeType", mimeType)
+                put("title", title)
+                put("chunkBase64", Base64.encodeToString(slice, Base64.NO_WRAP))
+                put("isVideo", false)
+                put("allowRawVideoStream", false)
+                put("timestampMs", System.currentTimeMillis())
+            }.toString()
+            if (!socket.send(frame)) {
+                allSent = false
+                break
+            }
+        }
+        val now = System.currentTimeMillis()
+        _relayState.value = _relayState.value.copy(
+            lastCommandSummary = if (allSent) {
+                "Uploaded original '$title' (${rawPhotoBytes.size / 1024} KB)"
+            } else {
+                "Original upload interrupted for '$title'"
+            },
+            lastTransferredBytes = _relayState.value.lastTransferredBytes + rawPhotoBytes.size,
+            lastUpdatedMs = now
+        )
+        return Result.success(allSent)
+    }
+
+    fun requestOriginalPhoto(
+        targetDeviceId: String,
+        remoteSyncId: String
+    ): Boolean {
+        val check = RelayTransferPolicy.validateCommandAndPayload(
+            commandType = RelayCommandType.REQUEST_ORIGINAL_PHOTO,
+            isVideo = false,
+            thumbnailBytesSize = 0,
+            requestsRawStream = false
+        )
+        if (check.isFailure) return false
+        val frame = JSONObject().apply {
+            put("type", RelayCommandType.REQUEST_ORIGINAL_PHOTO.name)
+            put("roomKey", securityPreferences.state.value.relayRoomKey)
+            put("targetDeviceId", targetDeviceId)
+            put("remoteSyncId", remoteSyncId)
+            put("isVideo", false)
+            put("allowRawVideoStream", false)
             put("timestampMs", System.currentTimeMillis())
         }.toString()
         return activeWebSocket?.send(frame) == true

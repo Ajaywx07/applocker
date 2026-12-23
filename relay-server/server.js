@@ -5,7 +5,11 @@ const { WebSocketServer } = require("ws");
 
 const PORT = parseInt(process.env.PORT || "8080", 10);
 const STORE_FILE = process.env.RELAY_STORE_FILE || path.join(__dirname, "data", "relay-store.json");
+const ORIGINALS_DIR = path.join(path.dirname(STORE_FILE), "originals");
 const MAX_THUMBNAIL_BYTES = 65536;
+const MAX_ORIGINAL_PHOTO_BYTES = 20 * 1024 * 1024;
+const MAX_ORIGINAL_CHUNK_BYTES = 512 * 1024;
+const STREAM_CHUNK_BYTES = 192 * 1024;
 const HEARTBEAT_MS = 25000;
 
 /**
@@ -95,10 +99,47 @@ function base64DecodedLength(b64) {
   }
 }
 
+function getOriginalFilePath(roomKey, deviceId, remoteSyncId) {
+  const safeRoom = sanitizeRoomKey(roomKey);
+  const safeDev = sanitizeId(deviceId);
+  const safeSync = sanitizeId(remoteSyncId);
+  return path.join(ORIGINALS_DIR, safeRoom, `${safeDev}__${safeSync}.bin`);
+}
+
+function hasOriginalPhotoOnDisk(roomKey, deviceId, remoteSyncId) {
+  if (!deviceId || !remoteSyncId) return false;
+  try {
+    return fs.existsSync(getOriginalFilePath(roomKey, deviceId, remoteSyncId));
+  } catch {
+    return false;
+  }
+}
+
+function deleteOriginalsForDevice(roomKey, deviceId) {
+  try {
+    const safeRoom = sanitizeRoomKey(roomKey);
+    const safeDev = sanitizeId(deviceId);
+    const roomDir = path.join(ORIGINALS_DIR, safeRoom);
+    if (!fs.existsSync(roomDir)) return;
+    const prefix = `${safeDev}__`;
+    for (const entry of fs.readdirSync(roomDir)) {
+      if (entry.startsWith(prefix)) {
+        fs.unlinkSync(path.join(roomDir, entry));
+      }
+    }
+  } catch (err) {
+    console.warn("[Relay] Failed cleaning originals for device:", err.message);
+  }
+}
+
 ensureStoreLoaded();
 
 // Map<WebSocket, { roomKey, deviceId, deviceName, isAlive }>
 const clients = new Map();
+// Map<transferKey, { roomKey, deviceId, remoteSyncId, totalChunks, mimeType, title, chunks: Array<Buffer|null>, received: number, createdAtMs: number }>
+const inFlightOriginalTransfers = new Map();
+// Map<itemCompositeKey, Set<WebSocket>>
+const pendingOriginalRequesters = new Map();
 
 const server = http.createServer((req, res) => {
   if (req.url === "/health" || req.url === "/") {
@@ -127,11 +168,38 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: "Not found. Connect via WebSocket (wss://...)" }));
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 512 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
 function sendJson(ws, payloadObj) {
   if (ws.readyState === ws.OPEN) {
     ws.send(JSON.stringify(payloadObj));
+  }
+}
+
+function streamOriginalBufferToClient(ws, roomKey, deviceId, remoteSyncId, rawBuf, itemMeta = {}) {
+  if (!ws || ws.readyState !== ws.OPEN || !rawBuf || rawBuf.length === 0) return;
+  const totalChunks = Math.max(1, Math.ceil(rawBuf.length / STREAM_CHUNK_BYTES));
+  const transferId = `srv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * STREAM_CHUNK_BYTES;
+    const end = Math.min(rawBuf.length, start + STREAM_CHUNK_BYTES);
+    const slice = rawBuf.subarray(start, end);
+    sendJson(ws, {
+      type: "ORIGINAL_PHOTO_CHUNK",
+      roomKey,
+      deviceId,
+      remoteSyncId,
+      transferId,
+      chunkIndex: i,
+      totalChunks,
+      totalBytes: rawBuf.length,
+      mimeType: itemMeta.mimeType || "image/jpeg",
+      title: itemMeta.title || "Original_Photo.jpg",
+      chunkBase64: slice.toString("base64"),
+      isVideo: false,
+      allowRawVideoStream: false,
+      timestampMs: Date.now(),
+    });
   }
 }
 
@@ -156,9 +224,12 @@ function isDeviceLiveInRoom(roomKey, deviceId) {
 
 function sendSnapshotToClient(ws, roomKey, targetDeviceId = null) {
   const room = getRoom(roomKey);
-  const allItems = Object.values(room.items || {}).filter(
-    (it) => !targetDeviceId || it.deviceId === targetDeviceId
-  );
+  const allItems = Object.values(room.items || {})
+    .filter((it) => !targetDeviceId || it.deviceId === targetDeviceId)
+    .map((it) => ({
+      ...it,
+      hasOriginalPhoto: !it.isVideo && hasOriginalPhotoOnDisk(roomKey, it.deviceId, it.remoteSyncId),
+    }));
   const devicesWithItems = new Set(allItems.map((it) => it.deviceId).filter(Boolean));
   const devicesList = Object.values(room.devices || {})
     .map((dev) => ({
@@ -261,6 +332,7 @@ wss.on("connection", (ws, req) => {
             delete room.items[itemKey];
           }
         }
+        deleteOriginalsForDevice(meta.roomKey, devId);
         scheduleSave();
         broadcastToRoom(meta.roomKey, { type: "DEVICE_REMOVED", deviceId: devId, timestampMs: Date.now() }, null);
       }
@@ -277,11 +349,183 @@ wss.on("connection", (ws, req) => {
               delete room.items[itemKey];
             }
           }
+          deleteOriginalsForDevice(meta.roomKey, devId);
           purged++;
         }
       }
       if (purged > 0) scheduleSave();
       sendSnapshotToClient(ws, meta.roomKey);
+      return;
+    }
+
+    if (type === "PUSH_ORIGINAL_PHOTO_CHUNK") {
+      if (msg.isVideo === true) {
+        sendJson(ws, {
+          type: "POLICY_REJECTED",
+          error: "Raw video streaming is disabled. Original transfer supports still photos only.",
+        });
+        return;
+      }
+      const devId = sanitizeId(msg.deviceId || meta.deviceId);
+      const remoteSyncId = sanitizeId(msg.remoteSyncId);
+      const transferId = sanitizeId(msg.transferId || "single");
+      const chunkIndex = Number(msg.chunkIndex || 0);
+      const totalChunks = Number(msg.totalChunks || 1);
+      if (!devId || !remoteSyncId || totalChunks < 1 || totalChunks > 160 || chunkIndex < 0 || chunkIndex >= totalChunks) {
+        sendJson(ws, { type: "RELAY_ERROR", error: "Invalid original photo chunk metadata" });
+        return;
+      }
+      const chunkB64 = String(msg.chunkBase64 || "");
+      let chunkBuf;
+      try {
+        chunkBuf = Buffer.from(chunkB64, "base64");
+      } catch {
+        sendJson(ws, { type: "RELAY_ERROR", error: "Malformed base64 chunk" });
+        return;
+      }
+      if (chunkBuf.length === 0 || chunkBuf.length > MAX_ORIGINAL_CHUNK_BYTES) {
+        sendJson(ws, { type: "POLICY_REJECTED", error: "Photo chunk exceeds relay size cap." });
+        return;
+      }
+
+      const transferKey = `${meta.roomKey}::${devId}::${remoteSyncId}::${transferId}`;
+      let entry = inFlightOriginalTransfers.get(transferKey);
+      if (!entry || entry.totalChunks !== totalChunks) {
+        entry = {
+          roomKey: meta.roomKey,
+          deviceId: devId,
+          remoteSyncId,
+          totalChunks,
+          mimeType: String(msg.mimeType || "image/jpeg").slice(0, 64),
+          title: String(msg.title || "Original_Photo.jpg").slice(0, 120),
+          chunks: new Array(totalChunks).fill(null),
+          received: 0,
+          totalBytes: 0,
+          createdAtMs: Date.now(),
+        };
+        inFlightOriginalTransfers.set(transferKey, entry);
+      }
+      if (!entry.chunks[chunkIndex]) {
+        entry.chunks[chunkIndex] = chunkBuf;
+        entry.received += 1;
+        entry.totalBytes += chunkBuf.length;
+      }
+      if (entry.totalBytes > MAX_ORIGINAL_PHOTO_BYTES) {
+        inFlightOriginalTransfers.delete(transferKey);
+        sendJson(ws, { type: "POLICY_REJECTED", error: "Original photo exceeds 20 MB relay cap." });
+        return;
+      }
+
+      if (entry.received === entry.totalChunks) {
+        inFlightOriginalTransfers.delete(transferKey);
+        const fullBuf = Buffer.concat(entry.chunks);
+        try {
+          const origPath = getOriginalFilePath(meta.roomKey, devId, remoteSyncId);
+          fs.mkdirSync(path.dirname(origPath), { recursive: true });
+          const tmpOrig = `${origPath}.tmp`;
+          fs.writeFileSync(tmpOrig, fullBuf);
+          fs.renameSync(tmpOrig, origPath);
+
+          const itemKey = `${devId}::${remoteSyncId}`;
+          if (room.items[itemKey]) {
+            room.items[itemKey].hasOriginalPhoto = true;
+            room.items[itemKey].originalSizeBytes = fullBuf.length;
+            scheduleSave();
+          }
+
+          sendJson(ws, {
+            type: "ORIGINAL_PHOTO_ACK",
+            deviceId: devId,
+            remoteSyncId,
+            originalSizeBytes: fullBuf.length,
+            timestampMs: Date.now(),
+          });
+
+          const reqKey = `${meta.roomKey}::${devId}::${remoteSyncId}`;
+          const waiters = pendingOriginalRequesters.get(reqKey);
+          if (waiters && waiters.size > 0) {
+            for (const waiterWs of waiters) {
+              streamOriginalBufferToClient(waiterWs, meta.roomKey, devId, remoteSyncId, fullBuf, entry);
+            }
+            pendingOriginalRequesters.delete(reqKey);
+          }
+
+          broadcastToRoom(
+            meta.roomKey,
+            {
+              type: "ORIGINAL_PHOTO_READY",
+              deviceId: devId,
+              remoteSyncId,
+              originalSizeBytes: fullBuf.length,
+              timestampMs: Date.now(),
+            },
+            ws
+          );
+        } catch (err) {
+          console.error("[Relay] Failed persisting original photo:", err.message);
+        }
+      }
+      return;
+    }
+
+    if (type === "REQUEST_ORIGINAL_PHOTO") {
+      if (msg.isVideo === true) {
+        sendJson(ws, {
+          type: "POLICY_REJECTED",
+          error: "Raw video streaming is disabled. Original transfer supports still photos only.",
+        });
+        return;
+      }
+      const targetDeviceId = sanitizeId(msg.targetDeviceId || msg.deviceId);
+      const remoteSyncId = sanitizeId(msg.remoteSyncId);
+      if (!targetDeviceId || !remoteSyncId) {
+        sendJson(ws, { type: "RELAY_ERROR", error: "Missing targetDeviceId or remoteSyncId" });
+        return;
+      }
+
+      const origPath = getOriginalFilePath(meta.roomKey, targetDeviceId, remoteSyncId);
+      const itemKey = `${targetDeviceId}::${remoteSyncId}`;
+      const itemMeta = room.items[itemKey] || {};
+      if (fs.existsSync(origPath)) {
+        try {
+          const fullBuf = fs.readFileSync(origPath);
+          streamOriginalBufferToClient(ws, meta.roomKey, targetDeviceId, remoteSyncId, fullBuf, itemMeta);
+          return;
+        } catch (err) {
+          console.warn("[Relay] Could not read cached original file:", err.message);
+        }
+      }
+
+      if (!isDeviceLiveInRoom(meta.roomKey, targetDeviceId)) {
+        sendJson(ws, {
+          type: "ORIGINAL_PHOTO_UNAVAILABLE",
+          deviceId: targetDeviceId,
+          remoteSyncId,
+          reason: "Source device is offline and original photo has not synced yet",
+          timestampMs: Date.now(),
+        });
+        return;
+      }
+
+      const reqKey = `${meta.roomKey}::${targetDeviceId}::${remoteSyncId}`;
+      if (!pendingOriginalRequesters.has(reqKey)) {
+        pendingOriginalRequesters.set(reqKey, new Set());
+      }
+      pendingOriginalRequesters.get(reqKey).add(ws);
+
+      broadcastToRoom(
+        meta.roomKey,
+        {
+          type: "REQUEST_ORIGINAL_PHOTO",
+          roomKey: meta.roomKey,
+          targetDeviceId,
+          remoteSyncId,
+          isVideo: false,
+          allowRawVideoStream: false,
+          timestampMs: Date.now(),
+        },
+        ws
+      );
       return;
     }
 
@@ -457,10 +701,20 @@ wss.on("connection", (ws, req) => {
       );
     }
     clients.delete(ws);
+    for (const [reqKey, waiters] of pendingOriginalRequesters.entries()) {
+      waiters.delete(ws);
+      if (waiters.size === 0) pendingOriginalRequesters.delete(reqKey);
+    }
   });
 });
 
 const heartbeatInterval = setInterval(() => {
+  const staleTransferCutoff = Date.now() - 60000;
+  for (const [tKey, transfer] of inFlightOriginalTransfers.entries()) {
+    if ((transfer.createdAtMs || 0) < staleTransferCutoff) {
+      inFlightOriginalTransfers.delete(tKey);
+    }
+  }
   for (const [ws, meta] of clients.entries()) {
     if (!meta.isAlive) {
       clients.delete(ws);

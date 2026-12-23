@@ -16,8 +16,12 @@ android {
     applicationId = "com.aistudio.rubivault.m7q9kx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val ciRunNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+    val explicitCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull()
+    val monotonicMinuteCode = (System.currentTimeMillis() / 60_000L).toInt()
+    versionCode = explicitCode ?: monotonicMinuteCode
+    versionName = (project.findProperty("appVersionName") as? String)
+      ?: if (ciRunNum != null) "1.0.$ciRunNum" else "1.0.${monotonicMinuteCode % 100000}"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

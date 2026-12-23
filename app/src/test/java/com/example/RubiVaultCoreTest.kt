@@ -576,6 +576,86 @@ class RubiVaultCoreTest {
             assertTrue(removed >= 1)
             assertEquals(null, dao.getPairedDeviceById("dev_offline_with_item"))
         }
+
+    @Test
+    fun `original photo chunk policy blocks video and reassembles photo into encrypted backup`() =
+        kotlinx.coroutines.test.runTest {
+            val videoChunkAttempt = com.example.core.data.remote.RelayTransferPolicy.validateCommandAndPayload(
+                commandType = com.example.core.data.remote.RelayCommandType.PUSH_ORIGINAL_PHOTO_CHUNK,
+                isVideo = true,
+                thumbnailBytesSize = 1024,
+                requestsRawStream = false
+            )
+            assertTrue(videoChunkAttempt.isFailure)
+            assertTrue(videoChunkAttempt.exceptionOrNull() is SecurityException)
+
+            val photoChunkOk = com.example.core.data.remote.RelayTransferPolicy.validateCommandAndPayload(
+                commandType = com.example.core.data.remote.RelayCommandType.PUSH_ORIGINAL_PHOTO_CHUNK,
+                isVideo = false,
+                thumbnailBytesSize = 64 * 1024,
+                requestsRawStream = false
+            )
+            assertTrue(photoChunkOk.isSuccess)
+
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            val peerId = "dev_orig_peer_01"
+            val syncId = "sync_orig_img_01"
+            dao.upsertPairedDevice(
+                com.example.core.data.local.PairedDeviceEntity(
+                    deviceId = peerId,
+                    deviceName = "Pixel Peer",
+                    modelName = "Pixel 9"
+                )
+            )
+            dao.insertCompanionMedia(
+                com.example.core.data.local.CompanionMediaEntity(
+                    deviceId = peerId,
+                    title = "HD_Portrait.jpg",
+                    folderName = "Camera",
+                    sizeBytes = 6L,
+                    isLockedInVault = true,
+                    remoteSyncId = syncId
+                )
+            )
+
+            val part1B64 = android.util.Base64.encodeToString(byteArrayOf(10, 20, 30), android.util.Base64.NO_WRAP)
+            val part2B64 = android.util.Base64.encodeToString(byteArrayOf(40, 50, 60), android.util.Base64.NO_WRAP)
+
+            container.vaultRepository.ingestRelayFrame(
+                org.json.JSONObject()
+                    .put("type", "ORIGINAL_PHOTO_CHUNK")
+                    .put("deviceId", peerId)
+                    .put("remoteSyncId", syncId)
+                    .put("transferId", "tx_1")
+                    .put("chunkIndex", 0)
+                    .put("totalChunks", 2)
+                    .put("chunkBase64", part1B64)
+                    .put("isVideo", false)
+                    .toString()
+            )
+            container.vaultRepository.ingestRelayFrame(
+                org.json.JSONObject()
+                    .put("type", "ORIGINAL_PHOTO_CHUNK")
+                    .put("deviceId", peerId)
+                    .put("remoteSyncId", syncId)
+                    .put("transferId", "tx_1")
+                    .put("chunkIndex", 1)
+                    .put("totalChunks", 2)
+                    .put("chunkBase64", part2B64)
+                    .put("isVideo", false)
+                    .toString()
+            )
+
+            val updated = dao.findCompanionBySyncId(peerId, syncId)
+            assertTrue(updated != null)
+            assertTrue(updated!!.encryptedBackupPath.isNotBlank())
+            assertTrue(java.io.File(updated.encryptedBackupPath).exists())
+            assertEquals("READY", container.vaultRepository.originalPhotoStatus.value["$peerId::$syncId"])
+        }
 }
 
 

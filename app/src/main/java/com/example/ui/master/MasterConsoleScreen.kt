@@ -193,6 +193,7 @@ fun MasterConsoleRoute(
     val securityState by consoleViewModel.securityState.collectAsStateWithLifecycle()
     val relayState by consoleViewModel.relayState.collectAsStateWithLifecycle()
     val thumbVersion by consoleViewModel.thumbVersion.collectAsStateWithLifecycle()
+    val originalPhotoStatus by consoleViewModel.originalPhotoStatus.collectAsStateWithLifecycle()
 
     val selectedDevice = remember(devices, selectedDeviceId) {
         devices.firstOrNull { it.deviceId == selectedDeviceId }
@@ -226,8 +227,10 @@ fun MasterConsoleRoute(
             items = visibleLockedItems,
             initialItemId = activeLightboxId,
             thumbVersion = thumbVersion,
+            originalPhotoStatus = originalPhotoStatus,
             loadLightboxBitmap = { consoleViewModel.loadLightboxBitmap(it) },
             getCachedLightboxBitmap = { consoleViewModel.getCachedLightboxBitmap(it) },
+            onRequestOriginal = { consoleViewModel.requestOriginalPhoto(it) },
             onClose = { consoleViewModel.closeLightbox() },
             onUnlock = { consoleViewModel.remoteUnlockItem(selectedDevice, it) },
             onMove = { moveTargetItem = it },

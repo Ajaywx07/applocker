@@ -30,13 +30,13 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
-      - name: Prepare debug keystore
+      - name: Prepare persistent debug keystore (for in-place APK updates)
         run: |
           if [ -s debug.keystore.base64 ]; then
-            echo "Decoding debug.keystore from debug.keystore.base64..."
+            echo "Decoding persistent debug.keystore from debug.keystore.base64..."
             base64 --decode debug.keystore.base64 > debug.keystore
           else
-            echo "Generating fallback debug.keystore..."
+            echo "::warning::debug.keystore.base64 missing; generating fallback debug.keystore"
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -47,6 +47,7 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
 
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
@@ -57,8 +58,11 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Build Debug APK (Updatable in-place)
+        run: |
+          MONOTONIC_CODE=$(($(date +%s) / 60))
+          echo "Building RubiVault v1.0.${{ github.run_number }} (versionCode=${MONOTONIC_CODE})"
+          ./gradlew :app:assembleDebug -PappVersionCode="${MONOTONIC_CODE}" -PappVersionName="1.0.${{ github.run_number }}" --no-daemon
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
@@ -93,7 +97,9 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon
+        run: |
+          MONOTONIC_CODE=$(($(date +%s) / 60))
+          ./gradlew :app:assembleRelease :app:bundleRelease -PappVersionCode="${MONOTONIC_CODE}" -PappVersionName="1.0.${{ github.run_number }}" --no-daemon
 
       - name: Upload Signed Release APK
         if: steps.release_check.outputs.enabled == 'true'
