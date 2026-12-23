@@ -39,6 +39,12 @@ interface VaultDao {
     @Query("UPDATE vault_media SET trashedAtMs = :trashedAt WHERE id IN (:ids)")
     suspend fun setTrashedBulk(ids: List<Long>, trashedAt: Long?)
 
+    @Query("SELECT * FROM vault_media WHERE isBundledSample = 1")
+    suspend fun getBundledSamplesSnapshot(): List<VaultMediaEntity>
+
+    @Query("DELETE FROM vault_media WHERE isBundledSample = 1")
+    suspend fun deleteBundledSamples()
+
     @Query("DELETE FROM vault_media WHERE id = :id")
     suspend fun deleteMediaById(id: Long)
 
@@ -207,6 +213,21 @@ interface CalcHistoryDao {
     @Query("SELECT * FROM paired_devices WHERE deviceId = :deviceId LIMIT 1")
     suspend fun getPairedDeviceById(deviceId: String): PairedDeviceEntity?
 
+    @Query("DELETE FROM paired_devices WHERE deviceId = :deviceId")
+    suspend fun deletePairedDeviceById(deviceId: String)
+
+    @Query("DELETE FROM paired_devices WHERE deviceId != :localDeviceId AND isOnline = 0 AND deviceId NOT IN (SELECT DISTINCT deviceId FROM companion_media)")
+    suspend fun purgeStaleEmptyOfflineDevices(localDeviceId: String): Int
+
     @Query("DELETE FROM companion_media WHERE id = :id AND deviceId = :deviceId")
     suspend fun deleteCompanionMedia(id: Long, deviceId: String)
+
+    @Query("DELETE FROM companion_media WHERE deviceId = :deviceId")
+    suspend fun deleteAllCompanionMediaForDevice(deviceId: String)
+
+    @Query(
+        "DELETE FROM companion_media WHERE encryptedBackupPath = '' AND thumbnailPreviewPath = '' " +
+            "AND (remoteSyncId = '' OR title IN ('IMG_2026_1042.jpg', 'Passport_Scan.jpg'))"
+    )
+    suspend fun deleteLegacyDummyCompanionMedia(): Int
 }

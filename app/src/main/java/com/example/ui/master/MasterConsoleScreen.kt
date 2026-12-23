@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Folder
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Shield
@@ -95,7 +97,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -188,6 +189,7 @@ fun MasterConsoleRoute(
     val folderFilter by consoleViewModel.selectedFolderFilter.collectAsStateWithLifecycle()
     val deletionFilter by consoleViewModel.deletionFilter.collectAsStateWithLifecycle()
     val selectedGalleryIds by consoleViewModel.selectedGalleryIds.collectAsStateWithLifecycle()
+    val onlineOnlyFilter by consoleViewModel.onlineOnlyFilter.collectAsStateWithLifecycle()
     val securityState by consoleViewModel.securityState.collectAsStateWithLifecycle()
     val relayState by consoleViewModel.relayState.collectAsStateWithLifecycle()
     val thumbVersion by consoleViewModel.thumbVersion.collectAsStateWithLifecycle()
@@ -198,6 +200,7 @@ fun MasterConsoleRoute(
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showPairDialog by remember { mutableStateOf(false) }
+    var deviceToRemove by remember { mutableStateOf<PairedDeviceEntity?>(null) }
     var showRelayUrlDialog by remember { mutableStateOf(false) }
     var moveTargetItem by remember { mutableStateOf<CompanionMediaEntity?>(null) }
     var showRemoteLockDialog by remember { mutableStateOf(false) }
@@ -322,6 +325,10 @@ fun MasterConsoleRoute(
                     allMedia = allCompanionMedia,
                     securityState = securityState,
                     relayState = relayState,
+                    onlineOnlyFilter = onlineOnlyFilter,
+                    onToggleOnlineOnly = { consoleViewModel.setOnlineOnlyFilter(it) },
+                    onPurgeOfflinePeers = { consoleViewModel.purgeOfflineStaleDevices() },
+                    onRemoveDevice = { deviceToRemove = it },
                     onPairDevice = { showPairDialog = true },
                     onSelectDevice = { consoleViewModel.selectDevice(it.deviceId) },
                     onToggleConsent = { device, granted -> consoleViewModel.toggleConsent(device, granted) },
@@ -374,6 +381,30 @@ fun MasterConsoleRoute(
                     if (err == null) showPairDialog = false
                     onDone(err)
                 }
+            }
+        )
+    }
+
+    val pendingRemove = deviceToRemove
+    if (pendingRemove != null) {
+        AlertDialog(
+            onDismissRequest = { deviceToRemove = null },
+            icon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Remove Paired Device?") },
+            text = {
+                Text(
+                    "Remove '${pendingRemove.deviceName}' and its cached thumbnails from this console and the relay room?",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    consoleViewModel.removeDevice(pendingRemove)
+                    deviceToRemove = null
+                }) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deviceToRemove = null }) { Text("Cancel") }
             }
         )
     }
@@ -617,6 +648,10 @@ private fun DeviceListDashboard(
     allMedia: List<CompanionMediaEntity>,
     securityState: SecuritySettingsState,
     relayState: RelayState,
+    onlineOnlyFilter: Boolean,
+    onToggleOnlineOnly: (Boolean) -> Unit,
+    onPurgeOfflinePeers: () -> Unit,
+    onRemoveDevice: (PairedDeviceEntity) -> Unit,
     onPairDevice: () -> Unit,
     onSelectDevice: (PairedDeviceEntity) -> Unit,
     onToggleConsent: (PairedDeviceEntity, Boolean) -> Unit,
@@ -627,6 +662,20 @@ private fun DeviceListDashboard(
     onRotateAllKeys: () -> Unit,
     onLockConsole: () -> Unit
 ) {
+    val localDeviceId = securityState.deviceId
+    val sortedDevices = remember(devices, localDeviceId, onlineOnlyFilter) {
+        devices
+            .filter { !onlineOnlyFilter || it.isOnline || it.deviceId == localDeviceId }
+            .sortedWith(
+                compareByDescending<PairedDeviceEntity> { it.deviceId == localDeviceId }
+                    .thenByDescending { it.isOnline }
+                    .thenByDescending { it.lastSyncMs }
+            )
+    }
+    val liveOnlineCount = remember(devices) { devices.count { it.isOnline } }
+    val offlineRemoteCount = remember(devices, localDeviceId) {
+        devices.count { it.deviceId != localDeviceId && !it.isOnline }
+    }
     val totalLocked = allMedia.count { it.isLockedInVault }
     val deletedLocallyCount = allMedia.count { it.deletedLocally }
     val totalRetryQueue = allMedia.count { it.syncState == "RETRY_QUEUED" || it.syncState == "DELETE_RETRY_QUEUED" }
@@ -826,12 +875,17 @@ private fun DeviceListDashboard(
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("WebSocket Auto-Reconnect Relay", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                text = securityState.relayServerUrl,
+                                text = "${securityState.relayServerUrl} · Room: ${securityState.relayRoomKey}",
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Use a unique Room Secret Key in Relay URL so only your own devices connect here.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
                                 text = relayState.lastCommandSummary,
@@ -853,15 +907,42 @@ private fun DeviceListDashboard(
         }
 
         item {
-            Text(
-                text = "Paired Fleet Devices (${devices.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 4.dp)
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Paired Fleet Devices ($liveOnlineCount live / ${devices.size} total)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (offlineRemoteCount > 0) {
+                        TextButton(
+                            onClick = onPurgeOfflinePeers,
+                            modifier = Modifier.testTag("purge_offline_peers_button")
+                        ) {
+                            Text("Clean Offline ($offlineRemoteCount)")
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !onlineOnlyFilter,
+                        onClick = { onToggleOnlineOnly(false) },
+                        label = { Text("All (${devices.size})") }
+                    )
+                    FilterChip(
+                        selected = onlineOnlyFilter,
+                        onClick = { onToggleOnlineOnly(true) },
+                        label = { Text("Live Only ($liveOnlineCount)") }
+                    )
+                }
+            }
         }
 
-        items(devices, key = { it.deviceId }) { device ->
+        items(sortedDevices, key = { it.deviceId }) { device ->
             val deviceMedia = allMedia.filter { it.deviceId == device.deviceId }
             val deviceLockedCount = deviceMedia.count { it.isLockedInVault }
             val deviceDeletedLocally = deviceMedia.count { it.deletedLocally }
@@ -869,6 +950,7 @@ private fun DeviceListDashboard(
                 device.pendingRetryCount,
                 deviceMedia.count { it.syncState == "RETRY_QUEUED" || it.syncState == "DELETE_RETRY_QUEUED" }
             )
+            val isLocalDevice = device.deviceId == localDeviceId
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -958,11 +1040,25 @@ private fun DeviceListDashboard(
                             )
                         }
                     }
-                    Switch(
-                        checked = device.consentGranted,
-                        onCheckedChange = { onToggleConsent(device, it) },
-                        modifier = Modifier.testTag("device_consent_switch_${device.deviceId}")
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!isLocalDevice) {
+                            IconButton(
+                                onClick = { onRemoveDevice(device) },
+                                modifier = Modifier.testTag("remove_device_${device.deviceId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Remove ${device.deviceName}",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = device.consentGranted,
+                            onCheckedChange = { onToggleConsent(device, it) },
+                            modifier = Modifier.testTag("device_consent_switch_${device.deviceId}")
+                        )
+                    }
                 }
             }
         }
@@ -1333,15 +1429,19 @@ private fun SelectedDeviceConsole(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Image(
-                                        painter = painterResource(
-                                            id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
-                                            else R.drawable.img_decoy_alpine_1797768370009
-                                        ),
-                                        contentDescription = item.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (item.isVideo) Icons.Default.VideocamOff else Icons.Default.Photo,
+                                            contentDescription = item.title,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
@@ -1394,15 +1494,19 @@ private fun CompanionVaultGridTile(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            Image(
-                painter = painterResource(
-                    id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
-                    else R.drawable.img_decoy_alpine_1797768370009
-                ),
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (item.isVideo) Icons.Default.VideocamOff else Icons.Default.Photo,
+                    contentDescription = item.title,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
         }
 
         if (item.deletedLocally) {
@@ -1499,15 +1603,19 @@ private fun CompanionVaultItemCard(
                         modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
                     )
                 } else {
-                    Image(
-                        painter = painterResource(
-                            id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
-                            else R.drawable.img_decoy_alpine_1797768370009
-                        ),
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (item.isVideo) Icons.Default.VideocamOff else Icons.Default.Photo,
+                            contentDescription = item.title,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

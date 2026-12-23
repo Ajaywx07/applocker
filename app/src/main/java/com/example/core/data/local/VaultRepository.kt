@@ -130,41 +130,19 @@ class VaultRepository(
         databaseSwitcher.getDatabase(mode).vaultDao().deleteHiddenNote(id)
     }
 
-    suspend fun ensureDecoySamplesIfEmpty() = withContext(Dispatchers.IO) {
-        ensureDefaultFolders(VaultMode.DECOY)
-        val dao = databaseSwitcher.getDatabase(VaultMode.DECOY).vaultDao()
-        if (dao.countAllMedia() > 0) return@withContext
-        val keyVersion = securityPreferences.state.value.keyVersion
-        val samples = listOf(
-            Triple(R.drawable.img_decoy_alpine_1797768370009, "Alpine_Morning.jpg", "General"),
-            Triple(R.drawable.img_decoy_coffee_1797768369646, "Desk_Notes.jpg", "Documents")
-        )
-        samples.forEach { (resId, title, album) ->
-            val bitmap = BitmapFactory.decodeResource(context.resources, resId) ?: return@forEach
-            val baos = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, baos)
-            bitmap.recycle()
-            val plain = baos.toByteArray()
-            val size = plain.size.toLong()
-            val file = cryptoVaultManager.encryptAndStore(
-                namespace = VaultMode.DECOY.namespace,
-                plainBytes = plain,
-                keyVersion = keyVersion
-            )
-            dao.insertMedia(
-                VaultMediaEntity(
-                    title = title,
-                    album = album,
-                    encryptedFilePath = file.absolutePath,
-                    namespace = VaultMode.DECOY.namespace,
-                    mimeType = "image/jpeg",
-                    isVideo = false,
-                    sizeBytes = size,
-                    keyVersion = keyVersion,
-                    isBundledSample = true
-                )
-            )
+    suspend fun purgeBundledDummyMedia() = withContext(Dispatchers.IO) {
+        listOf(VaultMode.PRIMARY, VaultMode.DECOY).forEach { mode ->
+            val dao = databaseSwitcher.getDatabase(mode).vaultDao()
+            val bundled = dao.getBundledSamplesSnapshot()
+            if (bundled.isNotEmpty()) {
+                bundled.forEach { sample ->
+                    cryptoVaultManager.secureDelete(sample.encryptedFilePath)
+                }
+                dao.deleteBundledSamples()
+            }
         }
+        val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+        companionDao.deleteLegacyDummyCompanionMedia()
     }
 
     suspend fun importMediaUri(
@@ -585,45 +563,24 @@ class VaultRepository(
 
     suspend fun ensureInitialPairedDevices() = withContext(Dispatchers.IO) {
         val dao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
-        if (dao.countPairedDevices() > 0) return@withContext
         val localState = securityPreferences.state.value
         val thisDeviceId = localState.deviceId.ifBlank { "dev_local_primary" }
-        dao.upsertPairedDevice(
-            PairedDeviceEntity(
-                deviceId = thisDeviceId,
-                deviceName = "This Device",
-                modelName = "${localState.deviceDisplayName} (Android ${Build.VERSION.RELEASE})",
-                isOnline = true,
-                consentGranted = true,
-                keyVersion = localState.keyVersion
+        dao.deleteLegacyDummyCompanionMedia()
+        dao.purgeStaleEmptyOfflineDevices(thisDeviceId)
+        val existingLocal = dao.getPairedDeviceById(thisDeviceId)
+        if (existingLocal == null) {
+            dao.upsertPairedDevice(
+                PairedDeviceEntity(
+                    deviceId = thisDeviceId,
+                    deviceName = "This Device",
+                    modelName = "${localState.deviceDisplayName} (Android ${Build.VERSION.RELEASE})",
+                    isOnline = true,
+                    connectionStatus = "ONLINE",
+                    consentGranted = true,
+                    keyVersion = localState.keyVersion
+                )
             )
-        )
-        // Seed opt-in companion gallery thumbnails scoped strictly to each device namespace
-        val now = System.currentTimeMillis()
-        dao.insertCompanionMedia(
-            CompanionMediaEntity(
-                deviceId = thisDeviceId,
-                title = "IMG_2026_1042.jpg",
-                folderName = "Camera",
-                sizeBytes = 312_400L,
-                isLockedInVault = false,
-                isHiddenFromGallery = false,
-                sampleResKey = "alpine",
-                updatedAtMs = now
-            )
-        )
-        dao.insertCompanionMedia(
-            CompanionMediaEntity(
-                deviceId = thisDeviceId,
-                title = "Passport_Scan.jpg",
-                folderName = "Documents",
-                sizeBytes = 248_900L,
-                isLockedInVault = false,
-                isHiddenFromGallery = false,
-                sampleResKey = "coffee",
-                updatedAtMs = now - 5000
-            )
-        )
+        }
     }
 
     suspend fun pairCompanionDevice(deviceName: String, modelName: String): Result<PairedDeviceEntity> =
@@ -636,39 +593,65 @@ class VaultRepository(
                     deviceId = id,
                     deviceName = cleanName,
                     modelName = modelName.trim().ifBlank { "Android Companion" }.take(60),
-                    isOnline = true,
+                    isOnline = false,
+                    connectionStatus = "OFFLINE",
                     consentGranted = true,
                     keyVersion = 1
                 )
                 val dao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
                 dao.upsertPairedDevice(device)
-                // Seed opt-in gallery preview items belonging strictly to this new device namespace
-                val now = System.currentTimeMillis()
-                dao.insertCompanionMedia(
-                    CompanionMediaEntity(
-                        deviceId = id,
-                        title = "${cleanName.replace(" ", "_")}_01.jpg",
-                        folderName = "Camera",
-                        sizeBytes = 420_100L,
-                        isLockedInVault = false,
-                        sampleResKey = "alpine",
-                        updatedAtMs = now
-                    )
-                )
-                dao.insertCompanionMedia(
-                    CompanionMediaEntity(
-                        deviceId = id,
-                        title = "${cleanName.replace(" ", "_")}_02.jpg",
-                        folderName = "Documents",
-                        sizeBytes = 195_300L,
-                        isLockedInVault = false,
-                        sampleResKey = "coffee",
-                        updatedAtMs = now - 2000
-                    )
-                )
                 device
             }
         }
+
+    suspend fun removePairedDevice(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val localId = currentDeviceId()
+            require(deviceId != localId) { "Cannot remove this local device" }
+            val dao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            val items = dao.getCompanionMediaForDeviceSnapshot(deviceId)
+            items.forEach { item ->
+                if (item.encryptedBackupPath.isNotBlank()) {
+                    cryptoVaultManager.secureDelete(item.encryptedBackupPath)
+                }
+                if (item.thumbnailPreviewPath.isNotBlank()) {
+                    cryptoVaultManager.secureDelete(item.thumbnailPreviewPath)
+                }
+            }
+            dao.deleteAllCompanionMediaForDevice(deviceId)
+            dao.deletePairedDeviceById(deviceId)
+            vaultRelayClient?.sendRemoveDeviceFromRelay(deviceId)
+            Unit
+        }
+    }
+
+    suspend fun purgeStaleOfflineDevices(): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val localId = currentDeviceId()
+            val dao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+            dao.deleteLegacyDummyCompanionMedia()
+            val allDevices = dao.observePairedDevices().first()
+            var removed = 0
+            allDevices.forEach { dev ->
+                if (dev.deviceId != localId && !dev.isOnline) {
+                    val items = dao.getCompanionMediaForDeviceSnapshot(dev.deviceId)
+                    items.forEach { item ->
+                        if (item.encryptedBackupPath.isNotBlank()) {
+                            cryptoVaultManager.secureDelete(item.encryptedBackupPath)
+                        }
+                        if (item.thumbnailPreviewPath.isNotBlank()) {
+                            cryptoVaultManager.secureDelete(item.thumbnailPreviewPath)
+                        }
+                    }
+                    dao.deleteAllCompanionMediaForDevice(dev.deviceId)
+                    dao.deletePairedDeviceById(dev.deviceId)
+                    removed++
+                }
+            }
+            vaultRelayClient?.sendPurgeStaleDevicesFromRelay()
+            removed
+        }
+    }
 
     suspend fun setDeviceConsent(deviceId: String, granted: Boolean) = withContext(Dispatchers.IO) {
         databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
@@ -1159,51 +1142,110 @@ class VaultRepository(
             val companionDao = databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
 
             when (type) {
-                "RELAY_SYNC_SNAPSHOT", "METADATA_BATCH_RESPONSE" -> {
+                "RELAY_SYNC_SNAPSHOT", "METADATA_BATCH_RESPONSE", "PURGE_STALE_ACK" -> {
+                    val localId = currentDeviceId()
+                    companionDao.deleteLegacyDummyCompanionMedia()
+
+                    val itemsArr = json.optJSONArray("items")
+                    val fallbackDevId = json.optString("deviceId", "")
+                    val validDeviceIdsWithItems = mutableSetOf<String>()
+                    if (itemsArr != null) {
+                        for (i in 0 until itemsArr.length()) {
+                            val itemJson = itemsArr.optJSONObject(i) ?: continue
+                            val devId = itemJson.optString("deviceId", fallbackDevId).ifBlank { continue }
+                            val title = itemJson.optString("title", "")
+                            val thumbB64 = itemJson.optString("thumbnailBase64", "")
+                                .ifBlank { itemJson.optString("thumbnailBase64Preview", "") }
+                            val isLegacyDummy = (title == "IMG_2026_1042.jpg" || title == "Passport_Scan.jpg") && thumbB64.isBlank()
+                            if (!isLegacyDummy) {
+                                validDeviceIdsWithItems.add(devId)
+                            }
+                        }
+                    }
+
                     val devicesArr = json.optJSONArray("devices")
                     if (devicesArr != null) {
                         for (i in 0 until devicesArr.length()) {
                             val d = devicesArr.optJSONObject(i) ?: continue
                             val devId = d.optString("deviceId", "").ifBlank { continue }
                             val existingDev = companionDao.getPairedDeviceById(devId)
+                            val isOnlineNow = if (devId == localId) true else d.optBoolean("isOnline", false)
+                            val hasLocalItems = existingDev != null &&
+                                companionDao.getCompanionMediaForDeviceSnapshot(devId).isNotEmpty()
+                            val hasRemoteItems = devId in validDeviceIdsWithItems
+                            // Never clutter fleet list with offline ghost peers that have 0 real items
+                            if (devId != localId && !isOnlineNow && !hasLocalItems && !hasRemoteItems) {
+                                continue
+                            }
+                            val rawModel = d.optString("modelName", "").trim()
+                            val resolvedModel = when {
+                                rawModel.isNotBlank() && rawModel != "Linked Android Device" -> rawModel
+                                existingDev != null && existingDev.modelName.isNotBlank() -> existingDev.modelName
+                                else -> "WebSocket Relay Peer"
+                            }
                             companionDao.upsertPairedDevice(
                                 PairedDeviceEntity(
                                     deviceId = devId,
-                                    deviceName = if (devId == currentDeviceId()) "This Device" else d.optString("deviceName", "Linked Device"),
-                                    modelName = d.optString("modelName", existingDev?.modelName ?: "WebSocket Relay Peer"),
-                                    isOnline = d.optBoolean("isOnline", true),
-                                    lastSyncMs = d.optLong("lastSeenMs", System.currentTimeMillis()),
+                                    deviceName = if (devId == localId) "This Device"
+                                    else d.optString("deviceName", existingDev?.deviceName ?: "Linked Device (${devId.takeLast(4)})"),
+                                    modelName = resolvedModel,
+                                    isOnline = isOnlineNow,
+                                    lastSyncMs = d.optLong("lastSeenMs", existingDev?.lastSyncMs ?: System.currentTimeMillis()),
                                     consentGranted = existingDev?.consentGranted ?: true,
                                     keyVersion = existingDev?.keyVersion ?: 1,
                                     pendingRetryCount = existingDev?.pendingRetryCount ?: 0,
-                                    connectionStatus = if (d.optBoolean("isOnline", true)) "ONLINE" else "OFFLINE",
+                                    connectionStatus = if (isOnlineNow) "ONLINE" else "OFFLINE",
                                     lastAttemptSyncMs = System.currentTimeMillis()
                                 )
                             )
                         }
                     }
-                    val itemsArr = json.optJSONArray("items")
-                    val fallbackDevId = json.optString("deviceId", "")
                     if (itemsArr != null) {
                         val touchedDevices = mutableSetOf<String>()
                         for (i in 0 until itemsArr.length()) {
                             val itemJson = itemsArr.optJSONObject(i) ?: continue
                             val devId = itemJson.optString("deviceId", fallbackDevId).ifBlank { continue }
+                            val title = itemJson.optString("title", "")
+                            val thumbB64 = itemJson.optString("thumbnailBase64", "")
+                                .ifBlank { itemJson.optString("thumbnailBase64Preview", "") }
+                            if ((title == "IMG_2026_1042.jpg" || title == "Passport_Scan.jpg") && thumbB64.isBlank()) {
+                                continue
+                            }
                             upsertRelayItemJson(companionDao, devId, itemJson)
                             touchedDevices.add(devId)
                         }
                         touchedDevices.forEach { refreshDeviceTelemetry(it) }
                     }
+                    companionDao.purgeStaleEmptyOfflineDevices(localId)
+                }
+
+                "DEVICE_REMOVED" -> {
+                    val devId = json.optString("deviceId", "").ifBlank { return@runCatching }
+                    if (devId != currentDeviceId()) {
+                        companionDao.deleteAllCompanionMediaForDevice(devId)
+                        companionDao.deletePairedDeviceById(devId)
+                    }
                 }
 
                 "DEVICE_PRESENCE" -> {
                     val devId = json.optString("deviceId", "").ifBlank { return@runCatching }
-                    val existingDev = companionDao.getPairedDeviceById(devId) ?: return@runCatching
-                    val isOnlineNow = json.optBoolean("isOnline", true)
+                    val isOnlineNow = json.optBoolean("isOnline", false)
+                    val existingDev = companionDao.getPairedDeviceById(devId)
+                    if (existingDev == null) {
+                        if (isOnlineNow) {
+                            ensurePeerDeviceRegistered(
+                                companionDao = companionDao,
+                                deviceId = devId,
+                                peerName = json.optString("deviceName", ""),
+                                modelName = json.optString("modelName", "")
+                            )
+                        }
+                        return@runCatching
+                    }
                     companionDao.upsertPairedDevice(
                         existingDev.copy(
-                            isOnline = isOnlineNow,
-                            connectionStatus = if (isOnlineNow) "ONLINE" else "OFFLINE",
+                            isOnline = if (devId == currentDeviceId()) true else isOnlineNow,
+                            connectionStatus = if (devId == currentDeviceId() || isOnlineNow) "ONLINE" else "OFFLINE",
                             lastAttemptSyncMs = System.currentTimeMillis()
                         )
                     )
@@ -1230,7 +1272,8 @@ class VaultRepository(
     private suspend fun ensurePeerDeviceRegistered(
         companionDao: CalcHistoryDao,
         deviceId: String,
-        peerName: String
+        peerName: String,
+        modelName: String = ""
     ) {
         if (companionDao.getPairedDeviceById(deviceId) == null) {
             companionDao.upsertPairedDevice(
@@ -1238,7 +1281,7 @@ class VaultRepository(
                     deviceId = deviceId,
                     deviceName = if (deviceId == currentDeviceId()) "This Device"
                     else peerName.ifBlank { "Linked Device (${deviceId.takeLast(4)})" },
-                    modelName = "WebSocket Relay Peer",
+                    modelName = modelName.ifBlank { "WebSocket Relay Peer" },
                     isOnline = true,
                     connectionStatus = "ONLINE"
                 )
@@ -1252,7 +1295,12 @@ class VaultRepository(
         json: JSONObject
     ) {
         val remoteSyncId = json.optString("remoteSyncId", "").ifBlank { return }
-        ensurePeerDeviceRegistered(companionDao, deviceId, json.optString("deviceName", ""))
+        ensurePeerDeviceRegistered(
+            companionDao = companionDao,
+            deviceId = deviceId,
+            peerName = json.optString("deviceName", ""),
+            modelName = json.optString("modelName", "")
+        )
         val title = json.optString("title", "Synced_Media.jpg")
         val folderName = json.optString("folderName", "Camera").ifBlank { "Camera" }
         val isVideo = json.optBoolean("isVideo", false)
@@ -1363,19 +1411,21 @@ class VaultRepository(
         val items = companionDao.getCompanionMediaForDeviceSnapshot(deviceId)
         val retryCount = items.count { it.syncState == "RETRY_QUEUED" || it.syncState == "DELETE_RETRY_QUEUED" }
         val networkOnline = vaultRelayClient?.isNetworkOnline() ?: true
+        val isLocalDevice = deviceId == currentDeviceId()
+        val effectiveOnline = if (isLocalDevice) networkOnline else dev.isOnline
         val status = when {
             !networkOnline -> "OFFLINE"
-            vaultRelayClient?.hasLiveRemoteTransport() == true -> "ONLINE"
-            retryCount > 0 -> "RECONNECTING"
+            !effectiveOnline -> "OFFLINE"
+            isLocalDevice && retryCount > 0 -> "RECONNECTING"
             else -> "ONLINE"
         }
         val now = System.currentTimeMillis()
         companionDao.updateDeviceFleetTelemetry(
             deviceId = deviceId,
-            isOnline = networkOnline,
+            isOnline = effectiveOnline,
             connectionStatus = status,
             pendingRetryCount = retryCount,
-            lastSyncMs = if (retryCount == 0) now else dev.lastSyncMs,
+            lastSyncMs = if (isLocalDevice && retryCount == 0) now else dev.lastSyncMs,
             lastAttemptSyncMs = now
         )
     }

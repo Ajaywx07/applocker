@@ -57,6 +57,9 @@ class MasterConsoleViewModel(
     private val _selectedGalleryIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedGalleryIds: StateFlow<Set<Long>> = _selectedGalleryIds.asStateFlow()
 
+    private val _onlineOnlyFilter = MutableStateFlow(false)
+    val onlineOnlyFilter: StateFlow<Boolean> = _onlineOnlyFilter.asStateFlow()
+
     private val thumbCache = mutableMapOf<String, Bitmap>()
     private val lightboxCache = mutableMapOf<String, Bitmap>()
     private val _thumbVersion = MutableStateFlow(0)
@@ -161,6 +164,44 @@ class MasterConsoleViewModel(
 
     fun clearGallerySelection() {
         _selectedGalleryIds.value = emptySet()
+    }
+
+    fun setOnlineOnlyFilter(enabled: Boolean) {
+        _onlineOnlyFilter.value = enabled
+    }
+
+    fun removeDevice(device: PairedDeviceEntity) {
+        viewModelScope.launch {
+            val res = vaultRepository.removePairedDevice(device.deviceId)
+            res.fold(
+                onSuccess = {
+                    if (_selectedDeviceId.value == device.deviceId) {
+                        _selectedDeviceId.value = null
+                    }
+                    _events.emit("Removed '${device.deviceName}' from paired fleet")
+                },
+                onFailure = { err ->
+                    _events.emit(err.message ?: "Unable to remove device")
+                }
+            )
+        }
+    }
+
+    fun purgeOfflineStaleDevices() {
+        viewModelScope.launch {
+            val res = vaultRepository.purgeStaleOfflineDevices()
+            res.fold(
+                onSuccess = { count ->
+                    _events.emit(
+                        if (count > 0) "Cleaned $count offline stale peer(s) from fleet & relay"
+                        else "No offline stale peers found"
+                    )
+                },
+                onFailure = { err ->
+                    _events.emit(err.message ?: "Unable to clean offline peers")
+                }
+            )
+        }
     }
 
     fun setMasterExclusionRetainRemote(retain: Boolean) {

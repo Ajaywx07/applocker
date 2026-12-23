@@ -27,6 +27,19 @@ function ensureStoreLoaded() {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.rooms === "object") {
         store = parsed;
+        const staleCutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+        for (const room of Object.values(store.rooms)) {
+          const itemsByDev = new Set(
+            Object.values(room.items || {}).map((it) => it && it.deviceId).filter(Boolean)
+          );
+          for (const [devId, dev] of Object.entries(room.devices || {})) {
+            if (!dev) continue;
+            dev.isOnline = false;
+            if (!itemsByDev.has(devId) && (dev.lastSeenMs || 0) < staleCutoffMs) {
+              delete room.devices[devId];
+            }
+          }
+        }
       }
     }
   } catch (err) {
@@ -131,12 +144,28 @@ function broadcastToRoom(roomKey, payloadObj, excludeWs = null) {
   }
 }
 
+function isDeviceLiveInRoom(roomKey, deviceId) {
+  if (!deviceId) return false;
+  for (const [sock, meta] of clients.entries()) {
+    if (sock.readyState === sock.OPEN && meta.roomKey === roomKey && meta.deviceId === deviceId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sendSnapshotToClient(ws, roomKey, targetDeviceId = null) {
   const room = getRoom(roomKey);
   const allItems = Object.values(room.items || {}).filter(
     (it) => !targetDeviceId || it.deviceId === targetDeviceId
   );
-  const devicesList = Object.values(room.devices || {});
+  const devicesWithItems = new Set(allItems.map((it) => it.deviceId).filter(Boolean));
+  const devicesList = Object.values(room.devices || {})
+    .map((dev) => ({
+      ...dev,
+      isOnline: isDeviceLiveInRoom(roomKey, dev.deviceId),
+    }))
+    .filter((dev) => dev.isOnline || devicesWithItems.has(dev.deviceId));
   sendJson(ws, {
     type: "RELAY_SYNC_SNAPSHOT",
     roomKey,
@@ -196,21 +225,62 @@ wss.on("connection", (ws, req) => {
       if (devId) {
         meta.deviceId = devId;
         meta.deviceName = String(msg.deviceName || meta.deviceName || `Device ${devId.slice(-4)}`).slice(0, 60);
+        const modelName = String(msg.modelName || room.devices[devId]?.modelName || "Linked Android Device").slice(0, 60);
         room.devices[devId] = {
           deviceId: devId,
           deviceName: meta.deviceName,
-          modelName: String(msg.modelName || "Linked Android Device").slice(0, 60),
+          modelName,
           lastSeenMs: Date.now(),
           isOnline: true,
         };
         scheduleSave();
         broadcastToRoom(
           meta.roomKey,
-          { type: "DEVICE_PRESENCE", deviceId: devId, isOnline: true, timestampMs: Date.now() },
+          {
+            type: "DEVICE_PRESENCE",
+            deviceId: devId,
+            deviceName: meta.deviceName,
+            modelName,
+            isOnline: true,
+            timestampMs: Date.now(),
+          },
           ws
         );
       }
       // Immediately send full missed-update snapshot so Master Vault stays updated on app open
+      sendSnapshotToClient(ws, meta.roomKey);
+      return;
+    }
+
+    if (type === "REMOVE_DEVICE") {
+      const devId = sanitizeId(msg.deviceId);
+      if (devId && room.devices[devId]) {
+        delete room.devices[devId];
+        for (const itemKey of Object.keys(room.items || {})) {
+          if (room.items[itemKey]?.deviceId === devId) {
+            delete room.items[itemKey];
+          }
+        }
+        scheduleSave();
+        broadcastToRoom(meta.roomKey, { type: "DEVICE_REMOVED", deviceId: devId, timestampMs: Date.now() }, null);
+      }
+      return;
+    }
+
+    if (type === "PURGE_STALE_DEVICES") {
+      let purged = 0;
+      for (const devId of Object.keys(room.devices || {})) {
+        if (!isDeviceLiveInRoom(meta.roomKey, devId)) {
+          delete room.devices[devId];
+          for (const itemKey of Object.keys(room.items || {})) {
+            if (room.items[itemKey]?.deviceId === devId) {
+              delete room.items[itemKey];
+            }
+          }
+          purged++;
+        }
+      }
+      if (purged > 0) scheduleSave();
       sendSnapshotToClient(ws, meta.roomKey);
       return;
     }

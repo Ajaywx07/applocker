@@ -2,6 +2,7 @@ package com.example.ui.master
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import com.example.R
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.NavigateBefore
 import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.BottomAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -59,12 +61,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.core.data.local.CompanionMediaEntity
 import com.example.core.data.local.PairedDeviceEntity
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -306,15 +306,23 @@ private fun ZoomableMasterItemPage(
                 modifier = imageModifier
             )
         } else {
-            Image(
-                painter = painterResource(
-                    id = if (item.sampleResKey == "coffee") R.drawable.img_decoy_coffee_1797768369646
-                    else R.drawable.img_decoy_alpine_1797768370009
-                ),
-                contentDescription = item.title,
-                contentScale = ContentScale.Fit,
-                modifier = imageModifier
-            )
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = if (item.isVideo) Icons.Default.VideocamOff else Icons.Default.Photo,
+                    contentDescription = item.title,
+                    tint = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(64.dp)
+                )
+                Text(
+                    text = if (item.isVideo) "Encrypted Video · Preview unavailable" else "No thumbnail preview synced yet",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.8f)
+                )
+            }
         }
 
         if (item.isVideo) {

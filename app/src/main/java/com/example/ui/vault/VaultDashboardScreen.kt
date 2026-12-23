@@ -1391,7 +1391,7 @@ fun FakePasswordQuickDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "When entered on the Calculator followed by '=', this PIN opens an isolated empty/sample vault with zero hint of your real vault.",
+                    text = "When entered on the Calculator followed by '=', this PIN opens an isolated empty decoy vault with zero hint of your real vault.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

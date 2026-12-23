@@ -189,7 +189,7 @@ fun SettingsHubScreen(
                             SettingActionRow(
                                 title = "Fake (Decoy) Password",
                                 subtitle = if (state.hasDecoyPin) {
-                                    "Active · opens isolated empty/sample vault"
+                                    "Active · opens isolated empty decoy vault"
                                 } else {
                                     "Optional · opens decoy vault when typed on calculator"
                                 },

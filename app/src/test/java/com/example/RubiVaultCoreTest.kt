@@ -469,6 +469,113 @@ class RubiVaultCoreTest {
             SecurityPreferences.normalizeRelayUrl("  ")
         )
     }
+
+    @Test
+    fun `pairing and purge seed zero dummy photos and remove legacy samples`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val localId = container.securityPreferences.state.value.deviceId
+            val primaryDao = container.databaseSwitcher.getDatabase(com.example.core.security.VaultMode.PRIMARY).vaultDao()
+            val decoyDao = container.databaseSwitcher.getDatabase(com.example.core.security.VaultMode.DECOY).vaultDao()
+            val companionDao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            decoyDao.insertMedia(
+                com.example.core.data.local.VaultMediaEntity(
+                    title = "Alpine_Morning.jpg",
+                    album = "General",
+                    encryptedFilePath = "",
+                    namespace = "decoy",
+                    mimeType = "image/jpeg",
+                    isVideo = false,
+                    sizeBytes = 1024L,
+                    isBundledSample = true
+                )
+            )
+            companionDao.insertCompanionMedia(
+                com.example.core.data.local.CompanionMediaEntity(
+                    deviceId = localId,
+                    title = "IMG_2026_1042.jpg",
+                    folderName = "Camera",
+                    sizeBytes = 1024L,
+                    isLockedInVault = true,
+                    remoteSyncId = ""
+                )
+            )
+
+            container.vaultRepository.purgeBundledDummyMedia()
+            assertTrue(primaryDao.getBundledSamplesSnapshot().isEmpty())
+            assertTrue(decoyDao.getBundledSamplesSnapshot().isEmpty())
+
+            container.vaultRepository.ensureInitialPairedDevices()
+            val paired = container.vaultRepository.pairCompanionDevice("Second Phone", "Pixel 8").getOrThrow()
+            assertEquals("OFFLINE", paired.connectionStatus)
+            assertFalse(paired.isOnline)
+            assertTrue(companionDao.getCompanionMediaForDeviceSnapshot(paired.deviceId).isEmpty())
+        }
+
+    @Test
+    fun `relay snapshot skips offline ghost peers and legacy dummy items and purges stale offline peers`() =
+        kotlinx.coroutines.test.runTest {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val app = context as RubiVaultApp
+            val container = app.container
+            val dao = container.databaseSwitcher.calcHistoryDatabase.calcHistoryDao()
+
+            val snapshotJson = org.json.JSONObject()
+                .put("type", "RELAY_SYNC_SNAPSHOT")
+                .put(
+                    "devices",
+                    org.json.JSONArray()
+                        .put(
+                            org.json.JSONObject()
+                                .put("deviceId", "dev_ghost_offline")
+                                .put("deviceName", "Linked Device (gh01)")
+                                .put("modelName", "WebSocket Relay Peer")
+                                .put("isOnline", false)
+                        )
+                        .put(
+                            org.json.JSONObject()
+                                .put("deviceId", "dev_offline_with_item")
+                                .put("deviceName", "Old Tablet")
+                                .put("modelName", "Lenovo TB-7306F")
+                                .put("isOnline", false)
+                        )
+                )
+                .put(
+                    "items",
+                    org.json.JSONArray()
+                        .put(
+                            org.json.JSONObject()
+                                .put("deviceId", "dev_ghost_offline")
+                                .put("remoteSyncId", "legacy_dummy_1")
+                                .put("title", "IMG_2026_1042.jpg")
+                                .put("thumbnailBase64", "")
+                        )
+                        .put(
+                            org.json.JSONObject()
+                                .put("deviceId", "dev_offline_with_item")
+                                .put("remoteSyncId", "real_item_1")
+                                .put("title", "Real_Receipt.jpg")
+                                .put("thumbnailBase64", "AQID")
+                        )
+                )
+                .toString()
+
+            container.vaultRepository.ingestRelayFrame(snapshotJson)
+
+            assertEquals(null, dao.getPairedDeviceById("dev_ghost_offline"))
+
+            val tablet = dao.getPairedDeviceById("dev_offline_with_item")
+            assertTrue(tablet != null)
+            assertFalse(tablet!!.isOnline)
+            assertEquals("OFFLINE", tablet.connectionStatus)
+
+            val removed = container.vaultRepository.purgeStaleOfflineDevices().getOrThrow()
+            assertTrue(removed >= 1)
+            assertEquals(null, dao.getPairedDeviceById("dev_offline_with_item"))
+        }
 }
 
 

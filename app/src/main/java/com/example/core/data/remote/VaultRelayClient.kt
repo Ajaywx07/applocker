@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.util.Base64
 import com.example.core.data.local.VaultDatabaseSwitcher
 import com.example.core.security.SecurityPreferences
@@ -242,12 +243,14 @@ class VaultRelayClient(
                         lastCommandSummary = "Live WebSocket connected (Room: $activeRoomKey)",
                         lastUpdatedMs = System.currentTimeMillis()
                     )
+                    val deviceModel = "${securityPreferences.state.value.deviceDisplayName.ifBlank { "Android Device" }} (Android ${Build.VERSION.RELEASE})"
                     // Immediately announce presence & subscribe for room catch-up snapshot
                     val hello = JSONObject().apply {
                         put("type", "SUBSCRIBE_DEVICE_VAULT")
                         put("roomKey", activeRoomKey)
                         put("deviceId", deviceId)
                         put("deviceName", deviceName)
+                        put("modelName", deviceModel)
                         put("metadataOnly", true)
                         put("allowRawVideoStream", false)
                     }.toString()
@@ -487,6 +490,7 @@ class VaultRelayClient(
             put("roomKey", securityPreferences.state.value.relayRoomKey)
             put("deviceId", deviceId)
             put("deviceName", securityPreferences.state.value.deviceDisplayName.ifBlank { "Android Device" })
+            put("modelName", "${securityPreferences.state.value.deviceDisplayName.ifBlank { "Android Device" }} (Android ${Build.VERSION.RELEASE})")
             put("remoteSyncId", remoteSyncId)
             put("title", title)
             put("isVideo", isVideo)
@@ -507,6 +511,25 @@ class VaultRelayClient(
             lastUpdatedMs = now
         )
         return Result.success(sentOverWs)
+    }
+
+    fun sendRemoveDeviceFromRelay(targetDeviceId: String): Boolean {
+        val frame = JSONObject().apply {
+            put("type", "REMOVE_DEVICE")
+            put("roomKey", securityPreferences.state.value.relayRoomKey)
+            put("deviceId", targetDeviceId)
+            put("timestampMs", System.currentTimeMillis())
+        }.toString()
+        return activeWebSocket?.send(frame) == true
+    }
+
+    fun sendPurgeStaleDevicesFromRelay(): Boolean {
+        val frame = JSONObject().apply {
+            put("type", "PURGE_STALE_DEVICES")
+            put("roomKey", securityPreferences.state.value.relayRoomKey)
+            put("timestampMs", System.currentTimeMillis())
+        }.toString()
+        return activeWebSocket?.send(frame) == true
     }
 
     fun requestRawVideoStream(deviceId: String, remoteSyncId: String): Result<Unit> {

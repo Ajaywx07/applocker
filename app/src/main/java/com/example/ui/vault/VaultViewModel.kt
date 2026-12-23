@@ -126,9 +126,7 @@ class VaultViewModel(
     init {
         viewModelScope.launch {
             vaultRepository.ensureDefaultFolders(mode)
-            if (mode == VaultMode.DECOY) {
-                vaultRepository.ensureDecoySamplesIfEmpty()
-            }
+            vaultRepository.purgeBundledDummyMedia()
             vaultRepository.purgeExpiredTrash(mode)
             refreshDiagnostics()
         }
