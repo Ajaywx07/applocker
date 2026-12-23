@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.security.AliasManager
 import com.example.core.security.BiometricAuthHelper
 import com.example.core.security.BiometricTargetMode
 import com.example.ui.calculator.CalculatorScreen
@@ -29,6 +30,9 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val securityState by container.securityPreferences.state.collectAsStateWithLifecycle()
+            LaunchedEffect(securityState.activeAlias) {
+                AliasManager.applyTaskDescription(this@MainActivity, securityState.activeAlias)
+            }
             LaunchedEffect(Unit) {
                 container.vaultRepository.syncAllLinkedDevicesNow()
             }

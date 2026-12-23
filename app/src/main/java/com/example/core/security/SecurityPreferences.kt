@@ -3,6 +3,7 @@ package com.example.core.security
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.annotation.AnyRes
 import androidx.annotation.DrawableRes
 import com.example.R
 import com.example.core.calculator.PinRouter
@@ -30,7 +31,8 @@ enum class LauncherAliasOption(
     val subtitle: String,
     val classNameSuffix: String,
     val group: AliasGroup,
-    @param:DrawableRes val previewResId: Int
+    @param:DrawableRes val previewResId: Int,
+    @param:AnyRes val mipmapResId: Int
 ) {
     // 5 Neutral / Calculator Icons
     CALCULATOR(
@@ -38,35 +40,40 @@ enum class LauncherAliasOption(
         subtitle = "Standard CalcVault ruby calculator",
         classNameSuffix = ".CalculatorAlias",
         group = AliasGroup.NEUTRAL,
-        previewResId = R.drawable.ic_rubivault_fg_1797768367625
+        previewResId = R.drawable.ic_rubivault_fg_1797768367625,
+        mipmapResId = R.mipmap.ic_launcher
     ),
     SCICALC(
         label = "SciCalc",
         subtitle = "Deep indigo fx scientific disguise",
         classNameSuffix = ".SciCalcAlias",
         group = AliasGroup.NEUTRAL,
-        previewResId = R.drawable.ic_alias_scicalc_img
+        previewResId = R.drawable.ic_alias_scicalc_img,
+        mipmapResId = R.mipmap.ic_alias_scicalc
     ),
     MATHPAD(
         label = "MathPad",
         subtitle = "Minimal emerald arithmetic grid",
         classNameSuffix = ".MathPadAlias",
         group = AliasGroup.NEUTRAL,
-        previewResId = R.drawable.ic_alias_mathpad_img
+        previewResId = R.drawable.ic_alias_mathpad_img,
+        mipmapResId = R.mipmap.ic_alias_mathpad
     ),
     WEATHER(
         label = "Weather",
         subtitle = "Sky forecast utility icon",
         classNameSuffix = ".WeatherAlias",
         group = AliasGroup.NEUTRAL,
-        previewResId = R.drawable.ic_alias_weather_img
+        previewResId = R.drawable.ic_alias_weather_img,
+        mipmapResId = R.mipmap.ic_alias_weather
     ),
     NOTES(
         label = "Notes",
         subtitle = "Warm amber minimalist notepad",
         classNameSuffix = ".NotesAlias",
         group = AliasGroup.NEUTRAL,
-        previewResId = R.drawable.ic_alias_notes_img
+        previewResId = R.drawable.ic_alias_notes_img,
+        mipmapResId = R.mipmap.ic_alias_notes
     ),
 
     // 5 Custom / Girlfriend-Focused Icons
@@ -75,35 +82,40 @@ enum class LauncherAliasOption(
         subtitle = "Warm smile portrait",
         classNameSuffix = ".GfSmileAlias",
         group = AliasGroup.PERSONAL,
-        previewResId = R.drawable.ic_alias_gf_smile_img
+        previewResId = R.drawable.ic_alias_gf_smile_img,
+        mipmapResId = R.mipmap.ic_alias_gf_smile
     ),
     GF_CASUAL(
         label = "Photos",
         subtitle = "Purple tee candid portrait",
         classNameSuffix = ".GfCasualAlias",
         group = AliasGroup.PERSONAL,
-        previewResId = R.drawable.ic_alias_gf_casual_img
+        previewResId = R.drawable.ic_alias_gf_casual_img,
+        mipmapResId = R.mipmap.ic_alias_gf_casual
     ),
     GF_CLASSIC(
         label = "Albums",
         subtitle = "Monochrome saree portrait",
         classNameSuffix = ".GfClassicAlias",
         group = AliasGroup.PERSONAL,
-        previewResId = R.drawable.ic_alias_gf_classic_img
+        previewResId = R.drawable.ic_alias_gf_classic_img,
+        mipmapResId = R.mipmap.ic_alias_gf_classic
     ),
     GF_FESTIVE(
         label = "Moments",
         subtitle = "Red & black saree smile",
         classNameSuffix = ".GfFestiveAlias",
         group = AliasGroup.PERSONAL,
-        previewResId = R.drawable.ic_alias_gf_festive_img
+        previewResId = R.drawable.ic_alias_gf_festive_img,
+        mipmapResId = R.mipmap.ic_alias_gf_festive
     ),
     GF_COUPLE(
         label = "Sweetheart",
         subtitle = "Couple forehead kiss portrait",
         classNameSuffix = ".GfCoupleAlias",
         group = AliasGroup.PERSONAL,
-        previewResId = R.drawable.ic_alias_gf_couple_img
+        previewResId = R.drawable.ic_alias_gf_couple_img,
+        mipmapResId = R.mipmap.ic_alias_gf_couple
     )
 }
 
@@ -287,7 +299,7 @@ class SecurityPreferences(context: Context) {
     }
 
     fun setAlias(alias: LauncherAliasOption) {
-        prefs.edit().putString(KEY_ALIAS, alias.name).apply()
+        prefs.edit().putString(KEY_ALIAS, alias.name).commit()
         refresh()
     }
 

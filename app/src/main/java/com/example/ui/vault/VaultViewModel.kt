@@ -1,5 +1,6 @@
 package com.example.ui.vault
 
+import android.content.Context
 import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
@@ -13,6 +14,8 @@ import com.example.core.data.local.StorageDiagnostics
 import com.example.core.data.local.VaultFolderEntity
 import com.example.core.data.local.VaultMediaEntity
 import com.example.core.data.local.VaultRepository
+import com.example.core.security.AliasManager
+import com.example.core.security.AliasSwitchResult
 import com.example.core.security.BiometricTargetMode
 import com.example.core.security.DeleteOriginalsResult
 import com.example.core.security.LauncherAliasOption
@@ -552,6 +555,25 @@ class VaultViewModel(
     fun setThemeMode(mode: ThemeMode) = securityPreferences.setThemeMode(mode)
     fun setAccentPreset(accent: AccentPreset) = securityPreferences.setAccentPreset(accent)
     fun setAlias(alias: LauncherAliasOption) = securityPreferences.setAlias(alias)
+
+    fun applyLauncherAlias(context: Context, alias: LauncherAliasOption): AliasSwitchResult {
+        val result = AliasManager.switchLauncherAlias(context, alias)
+        if (result.success) {
+            securityPreferences.setAlias(alias)
+        } else {
+            val activeSystem = AliasManager.detectActiveManifestAlias(context)
+            if (activeSystem != null && activeSystem != securityPreferences.state.value.activeAlias) {
+                securityPreferences.setAlias(activeSystem)
+            }
+        }
+        return result
+    }
+
+    fun syncActiveAliasFromSystem(context: Context) {
+        val currentSaved = securityPreferences.state.value.activeAlias
+        AliasManager.ensurePersistedAliasApplied(context, currentSaved)
+    }
+
     fun setFakeCrashEnabled(enabled: Boolean) = securityPreferences.setFakeCrashEnabled(enabled)
     fun setShakeToCloseEnabled(enabled: Boolean) = securityPreferences.setShakeToCloseEnabled(enabled)
     fun setFaceDownAutoLockEnabled(enabled: Boolean) = securityPreferences.setFaceDownAutoLockEnabled(enabled)

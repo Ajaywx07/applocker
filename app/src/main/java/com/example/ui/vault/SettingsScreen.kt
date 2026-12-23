@@ -135,6 +135,7 @@ fun SettingsHubScreen(
     var showIntruderDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        viewModel.syncActiveAliasFromSystem(context)
         viewModel.messages.collect { snackbarHostState.showSnackbar(it) }
     }
 
@@ -336,17 +337,52 @@ fun SettingsHubScreen(
                     SectionCard(title = "Stealth & Disguise", icon = Icons.Default.VisibilityOff) {
                         Text("Extended App Icon Switcher (10 Icons)", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Switches Android <activity-alias> persistently across reboots. Some OEM launchers refresh home screen icons after a short delay.",
+                            text = "Switches the active Android <activity-alias> immediately without closing the app and persists across reboots. Most launchers refresh within 1–5s; some OEM launchers update after returning Home.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 2.dp, bottom = 10.dp)
+                            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
                         )
+                        val activeComponentName = remember(state.activeAlias) {
+                            AliasManager.resolveComponentName(context, state.activeAlias).className
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                        ) {
+                            Text(
+                                text = "ACTIVE ALIAS: ${state.activeAlias.label} ($activeComponentName)",
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
 
                         val neutralAliases = remember {
                             LauncherAliasOption.entries.filter { it.group == AliasGroup.NEUTRAL }
                         }
                         val personalAliases = remember {
                             LauncherAliasOption.entries.filter { it.group == AliasGroup.PERSONAL }
+                        }
+
+                        val onAliasSelected: (LauncherAliasOption) -> Unit = { alias ->
+                            val result = viewModel.applyLauncherAlias(context, alias)
+                            coroutineScope.launch {
+                                if (result.success) {
+                                    snackbarHostState.showSnackbar(
+                                        "Launcher icon switched to '${alias.label}' (${result.activeLauncherCount} active · persists across reboots)"
+                                    )
+                                } else {
+                                    snackbarHostState.showSnackbar(
+                                        result.errorMessage ?: "Could not switch launcher icon"
+                                    )
+                                }
+                            }
                         }
 
                         Text(
@@ -359,13 +395,7 @@ fun SettingsHubScreen(
                         AliasIconGrid(
                             aliases = neutralAliases,
                             activeAlias = state.activeAlias,
-                            onSelect = { alias ->
-                                viewModel.setAlias(alias)
-                                AliasManager.switchLauncherAlias(context, alias)
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("App icon set to '${alias.label}' (persists across reboots)")
-                                }
-                            }
+                            onSelect = onAliasSelected
                         )
 
                         Spacer(modifier = Modifier.height(14.dp))
@@ -379,13 +409,7 @@ fun SettingsHubScreen(
                         AliasIconGrid(
                             aliases = personalAliases,
                             activeAlias = state.activeAlias,
-                            onSelect = { alias ->
-                                viewModel.setAlias(alias)
-                                AliasManager.switchLauncherAlias(context, alias)
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("App icon set to '${alias.label}' (persists across reboots)")
-                                }
-                            }
+                            onSelect = onAliasSelected
                         )
 
                         Spacer(modifier = Modifier.height(10.dp))

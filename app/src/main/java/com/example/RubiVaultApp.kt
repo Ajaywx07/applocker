@@ -61,6 +61,10 @@ class RubiVaultApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        com.example.core.security.AliasManager.ensurePersistedAliasApplied(
+            this,
+            container.securityPreferences.state.value.activeAlias
+        )
         container.startRealTimeSync()
     }
 }

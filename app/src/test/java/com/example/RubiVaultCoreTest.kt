@@ -92,7 +92,7 @@ class RubiVaultCoreTest {
     }
 
     @Test
-    fun `launcher alias catalog provides 5 neutral and 5 girlfriend icons`() {
+    fun `launcher alias catalog provides 5 neutral and 5 girlfriend icons and switches exclusively`() {
         val all = com.example.core.security.LauncherAliasOption.entries
         assertEquals(10, all.size)
         assertEquals(5, all.count { it.group == com.example.core.security.AliasGroup.NEUTRAL })
@@ -100,13 +100,54 @@ class RubiVaultCoreTest {
         assertEquals(10, all.map { it.classNameSuffix }.toSet().size)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val pm = context.packageManager
         all.forEach { alias ->
             assertTrue(alias.previewResId != 0)
+            assertTrue(alias.mipmapResId != 0)
             assertTrue(context.resources.getResourceName(alias.previewResId).isNotBlank())
+            assertTrue(context.resources.getResourceName(alias.mipmapResId).isNotBlank())
+            val comp = com.example.core.security.AliasManager.resolveComponentName(context, alias)
+            assertEquals("com.example${alias.classNameSuffix}", comp.className)
         }
-        com.example.core.security.AliasManager.switchLauncherAlias(
+
+        val switchCouple = com.example.core.security.AliasManager.switchLauncherAlias(
             context,
             com.example.core.security.LauncherAliasOption.GF_COUPLE
+        )
+        assertTrue(switchCouple.success)
+        assertEquals(1, switchCouple.activeLauncherCount)
+        assertEquals(9, switchCouple.disabledCount)
+        assertEquals(
+            com.example.core.security.LauncherAliasOption.GF_COUPLE,
+            com.example.core.security.AliasManager.detectActiveManifestAlias(context)
+        )
+        all.forEach { alias ->
+            val comp = com.example.core.security.AliasManager.resolveComponentName(context, alias)
+            val expectedState = if (alias == com.example.core.security.LauncherAliasOption.GF_COUPLE) {
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            assertEquals(expectedState, pm.getComponentEnabledSetting(comp))
+        }
+
+        val prefs1 = SecurityPreferences(context)
+        prefs1.setAlias(com.example.core.security.LauncherAliasOption.SCICALC)
+        val switchSci = com.example.core.security.AliasManager.ensurePersistedAliasApplied(
+            context,
+            SecurityPreferences(context).state.value.activeAlias
+        )
+        assertTrue(switchSci.success)
+        assertEquals(1, switchSci.activeLauncherCount)
+        assertEquals(
+            com.example.core.security.LauncherAliasOption.SCICALC,
+            com.example.core.security.AliasManager.detectActiveManifestAlias(context)
+        )
+        assertTrue(
+            com.example.core.security.AliasManager.isAliasExclusivelyActive(
+                context,
+                com.example.core.security.LauncherAliasOption.SCICALC
+            )
         )
     }
 
